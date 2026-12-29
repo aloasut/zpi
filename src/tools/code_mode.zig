@@ -57,11 +57,13 @@ fn isFatalBridgeError(err: anyerror) bool {
 }
 
 pub fn isBridgeAllowedTool(tool: agent.Tool) bool {
+    if (tool.source == .mcp) return true;
+    if (!tool.builtin) return false;
     const name = tool.definition.name;
     inline for (.{ "read", "grep", "find", "ls", "context_search", "context_read", "get_content" }) |allowed| {
         if (std.mem.eql(u8, name, allowed)) return true;
     }
-    return tool.source == .mcp;
+    return false;
 }
 
 pub fn makeCodeExecTool(a: std.mem.Allocator, bridge: *Bridge) !agent.Tool {

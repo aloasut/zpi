@@ -1028,7 +1028,9 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
             @memcpy(req.tools_buf[0..default_tools.len], default_tools_buf[0..default_tools.len]);
         }
         req.parallel_count = 1;
-        if (default_background) {
+        // Unattended fail-stop cannot observe rejections inside detached
+        // background jobs, so background requests run synchronously there.
+        if (default_background and !context.fail_stop) {
             const mgr = context.async_manager orelse return error.SubagentAsyncUnavailable;
             const job = try mgr.spawn(context.gpa, context, ctx.io, ctx.cwd, req);
             const text = try std.json.Stringify.valueAlloc(ctx.allocator, .{

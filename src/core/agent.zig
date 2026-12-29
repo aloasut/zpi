@@ -247,8 +247,16 @@ pub const Agent = struct {
             var turn_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer turn_arena.deinit();
             const turn_alloc = turn_arena.allocator();
+            // Snapshot the mode's enabled tools for this batch. Keep tools that
+            // are temporarily unavailable (e.g. a faulted plugin) in the
+            // snapshot so stale calls hit their own error path instead of
+            // "Unknown tool", but only advertise available tools to the provider.
+            // Tools outside the enabled set stay absent, so mid-turn mode
+            // switches (exit_plan) still require a fresh model request and
+            // schema check.
+            const request_tools = try turn_alloc.dupe(Tool, self.tools);
             var definition_count: usize = 0;
-            for (self.tools) |tool| {
+            for (request_tools) |tool| {
                 if (!tool.available()) continue;
                 definition_buffer[definition_count] = tool.definition;
                 definition_count += 1;
@@ -298,7 +306,7 @@ pub const Agent = struct {
             // Tool schemas are validated at registration, but a provider can
             // still emit arguments that violate them. Reject the whole batch
             // before any side effect and answer every call, so history stays paired.
-            const rejected_batch = try self.validateCallBatch(turn_alloc, collected.calls.items);
+            const rejected_batch = try self.validateCallBatch(turn_alloc, collected.calls.items, request_tools);
             if (reason == .length and collected.text.items.len == 0 and collected.calls.items.len == 0 and collected.thinking_blocks.items.len == 0 and !overflow_recovered) {
                 if (self.compaction_hook) |hook| {
                     if (hook.recover_overflow) |recover| {
@@ -377,7 +385,10 @@ pub const Agent = struct {
                     }
                 }
                 if (self.on_turn_stop) |stop_hook| {
-                    stop_hook(self.before_tool_context) catch {};
+                    stop_hook(self.before_tool_context) catch |err| {
+                        if (err == error.Canceled or err == error.OutOfMemory) return err;
+                        if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) return err;
+                    };
                 }
                 try sink.emit(sink.context, .settled);
                 return;
@@ -393,12 +404,12 @@ pub const Agent = struct {
                         if (pending_steering != null) steered = true;
                     }
                 }
-                if (!steered and rejected_batch == null) {
+                if (!steered and rejected_batch == null and !self.fail_stop_on_denial) {
                     const max_parallel: usize = 8;
                     var run_end = call_idx;
-                    while (run_end < calls.len and run_end - call_idx < max_parallel and self.isConcurrentReadOnly(calls[run_end])) : (run_end += 1) {}
+                    while (run_end < calls.len and run_end - call_idx < max_parallel and self.isConcurrentReadOnly(calls[run_end], request_tools)) : (run_end += 1) {}
                     if (run_end - call_idx >= 2) {
-                        try self.executeParallelBatch(calls[call_idx..run_end], sink);
+                        try self.executeParallelBatch(calls[call_idx..run_end], sink, request_tools);
                         call_idx = run_end;
                         continue;
                     }
@@ -412,7 +423,7 @@ pub const Agent = struct {
                 else if (rejected_batch) |reason_text|
                     .{ .text = try std.fmt.allocPrint(turn_alloc, "{s} No calls in this batch were executed. Re-issue the corrected tool calls.", .{reason_text}), .is_error = true }
                 else
-                    try self.executeTool(call, turn_alloc, sink, null);
+                    try self.executeTool(call, turn_alloc, sink, null, request_tools);
                 model.Timing.finish(self.timing, self.io, tool_started, "tool_execute_only");
                 try self.appendToolResult(turn_alloc, call, result);
                 try self.notifyCommit(sink);
@@ -622,10 +633,11 @@ pub const Agent = struct {
     /// arguments or a schema violation, so the caller fails the whole batch
     /// closed. A tool without a declared schema is unconstrained; built-in
     /// decoders keep their own checks, while plugin and MCP tools fail here.
-    fn validateCallBatch(self: *Agent, allocator: std.mem.Allocator, calls: []const model.ToolCall) !?[]const u8 {
+    fn validateCallBatch(self: *Agent, allocator: std.mem.Allocator, calls: []const model.ToolCall, tools: []const Tool) !?[]const u8 {
+        _ = self;
         for (calls) |call| {
             if (call.arguments_error != null) return "Tool call rejected: arguments must be a valid JSON object.";
-            for (self.tools) |tool| {
+            for (tools) |tool| {
                 if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
                 if (!tool.available()) break;
                 const outcome = schema.validate(allocator, tool.definition.parameters, call.arguments) catch |err| switch (err) {
@@ -642,25 +654,27 @@ pub const Agent = struct {
         return null;
     }
 
-    fn isConcurrentReadOnly(self: *const Agent, call: model.ToolCall) bool {
-        for (self.tools) |tool| {
+    fn isConcurrentReadOnly(self: *const Agent, call: model.ToolCall, tools: []const Tool) bool {
+        _ = self;
+        for (tools) |tool| {
             if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
             return tool.available() and tool.read_only_concurrent and !tool.defer_authorization;
         }
         return false;
     }
 
-    fn executeParallelBatch(self: *Agent, batch: []const model.ToolCall, sink: Sink) !void {
+    fn executeParallelBatch(self: *Agent, batch: []const model.ToolCall, sink: Sink, tools: []const Tool) !void {
         const max_parallel = 8;
         const Worker = struct {
             agent_ptr: *Agent,
             call: model.ToolCall,
             sink: Sink,
             sink_mutex: *std.Io.Mutex,
+            tools: []const Tool,
             arena: std.heap.ArenaAllocator,
             outcome: anyerror!ToolResult = .{ .text = "" },
             fn run(w: *@This()) void {
-                w.outcome = w.agent_ptr.executeTool(w.call, w.arena.allocator(), w.sink, w.sink_mutex);
+                w.outcome = w.agent_ptr.executeTool(w.call, w.arena.allocator(), w.sink, w.sink_mutex, w.tools);
             }
         };
         for (batch) |call| try sink.emit(sink.context, .{ .tool_start = call });
@@ -682,6 +696,7 @@ pub const Agent = struct {
                 .call = call,
                 .sink = sink,
                 .sink_mutex = &sink_mutex,
+                .tools = tools,
                 .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
             };
             threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
@@ -743,8 +758,8 @@ pub const Agent = struct {
             };
         }
     };
-    fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink, sink_mutex: ?*std.Io.Mutex) !ToolResult {
-        for (self.tools) |tool| {
+    fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink, sink_mutex: ?*std.Io.Mutex, tools: []const Tool) !ToolResult {
+        for (tools) |tool| {
             if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
             if (!tool.available()) return .{ .text = "Tool failed: PluginUnavailable", .is_error = true };
             var update = Update{ .call = call, .sink = sink, .plugin_id = tool.plugin_id, .io = self.io, .mutex = sink_mutex };
@@ -775,10 +790,13 @@ pub const Agent = struct {
             // schemas, but only this point sees every source uniformly.
             if (self.before_tool_gate) |gate| {
                 const gated = gate(self.before_tool_context, tool, context, call.arguments) catch |err| {
+                    const denied = err == error.CapabilityDenied or (self.fail_stop_on_denial and isSecurityBoundaryError(err));
                     const outcome: security.Outcome = if (err == error.Canceled)
                         .cancelled
                     else if (err == error.OutOfMemory)
                         .unknown
+                    else if (denied)
+                        .denied
                     else
                         .failed;
                     if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, outcome);
@@ -787,7 +805,7 @@ pub const Agent = struct {
                         if (self.fail_stop_on_denial) return error.CapabilityDenied;
                         return authorizationDenied(allocator, authorization);
                     }
-                    if (self.fail_stop_on_denial and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
+                    if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
                         return err;
                     }
                     // Fail closed: never allow tool execution when a policy/security gate errors.
@@ -814,7 +832,7 @@ pub const Agent = struct {
                     .unknown
                 else if (err == error.Canceled)
                     if (context.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown
-                else if (err == error.CapabilityDenied or (self.fail_stop_on_denial and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)))
+                else if (err == error.CapabilityDenied or (self.fail_stop_on_denial and isSecurityBoundaryError(err)))
                     .denied
                 else
                     .failed;
@@ -825,7 +843,7 @@ pub const Agent = struct {
                     if (self.fail_stop_on_denial) return error.CapabilityDenied;
                     return authorizationDenied(allocator, authorization);
                 }
-                if (self.fail_stop_on_denial and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
+                if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
                     return err;
                 }
                 if (tool.format_error) |fmt_err| {
@@ -849,8 +867,8 @@ pub const Agent = struct {
                         if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
                         return err;
                     }
-                    if (self.fail_stop_on_denial and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
-                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
+                    if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .denied);
                         return err;
                     }
                     break :blk null;
@@ -870,8 +888,8 @@ pub const Agent = struct {
                         if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
                         return err;
                     }
-                    if (self.fail_stop_on_denial and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
-                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
+                    if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .denied);
                         return err;
                     }
                     break :blk null;
@@ -886,6 +904,10 @@ pub const Agent = struct {
         return .{ .text = try allocator.print("Unknown tool: {s}", .{call.name}), .is_error = true };
     }
 };
+
+fn isSecurityBoundaryError(err: anyerror) bool {
+    return err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied;
+}
 
 fn authorizationDenied(a: std.mem.Allocator, authorization: ?security.Authorization) !ToolResult {
     var details: std.json.ObjectMap = .empty;

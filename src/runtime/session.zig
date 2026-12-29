@@ -124,8 +124,12 @@ pub const Store = struct {
     file_inode: u64 = 0,
     corrupt_line: ?usize = null,
     failed: bool = false,
+    defer_truncate: bool = false,
     session_config: ?SessionConfig = null,
     title: ?[]const u8 = null,
+    /// True only when this store created the session sidecar, so rollback never
+    /// removes a pre-existing sidecar the failed materialize did not write.
+    owns_sidecar: bool = false,
 
     pub fn memory(allocator: std.mem.Allocator, io: std.Io) Store {
         return .{ .allocator = allocator, .io = io, .arena = .init(allocator) };
@@ -157,15 +161,21 @@ pub const Store = struct {
             .exclusive = true,
             .permissions = try files.privatePermissions(),
         });
-        errdefer {
+        var owned = false;
+        errdefer if (!owned) {
             created.close(self.io);
             std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
-        }
+        };
         if (!try files.tryLockExclusive(self.io, created)) return error.SessionBusy;
         try files.restrictPrivate(created);
+        const inode: u64 = @intCast((try created.stat(self.io)).inode);
         self.file = created;
+        self.file_inode = inode;
+        owned = true;
+        // A failed materialize restores the staged store and releases the
+        // handle once, so retries or deinit never touch a closed descriptor.
+        errdefer self.rollbackMaterialize();
         // Bind the sidecar identity before any record write refreshes it.
-        self.file_inode = @intCast((try self.file.?.stat(self.io)).inode);
         try self.writeRecord(.{ .type = .session, .cwd = self.cwd });
         for (self.entries.items) |entry| {
             if (entry.branch_summary) |bs| {
@@ -177,8 +187,27 @@ pub const Store = struct {
             }
         }
         self.pending_create = false;
-        errdefer self.failed = true;
         try self.refreshSessionConfigSidecar();
+    }
+
+    fn rollbackMaterialize(self: *Store) void {
+        if (self.file) |file| file.close(self.io);
+        self.file = null;
+        self.file_inode = 0;
+        self.write_offset = 0;
+        self.pending_create = true;
+        self.defer_truncate = false;
+        self.failed = false;
+        if (self.file_path) |path| {
+            std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+            if (self.owns_sidecar) {
+                if (self.sessionConfigPath(self.allocator) catch null) |sidecar| {
+                    std.Io.Dir.cwd().deleteFile(self.io, sidecar) catch {};
+                    self.allocator.free(sidecar);
+                }
+                self.owns_sidecar = false;
+            }
+        }
     }
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Store {
         return openForWorkspace(allocator, io, path, null);
@@ -215,6 +244,17 @@ pub const Store = struct {
     }
 
     pub fn openForWorkspace(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: ?[]const u8) !Store {
+        return openForWorkspaceInternal(allocator, io, path, cwd, false);
+    }
+
+    /// Like openForWorkspace, but a torn trailing record is only truncated on
+    /// first write or explicit `flushTail`, so staged prepares leave the file
+    /// untouched until commit.
+    pub fn openForWorkspaceStaged(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: ?[]const u8) !Store {
+        return openForWorkspaceInternal(allocator, io, path, cwd, true);
+    }
+
+    fn openForWorkspaceInternal(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: ?[]const u8, defer_truncate: bool) !Store {
         var store = memory(allocator, io);
         errdefer store.deinit();
         // Do not follow a session symlink or block while opening a FIFO swapped
@@ -240,8 +280,17 @@ pub const Store = struct {
         }
         try store.loadSessionConfigSidecar();
         // The newline commit marker excludes a torn final record.
-        if (store.write_offset < len) try file.setLength(io, store.write_offset);
+        if (store.write_offset < len) {
+            if (defer_truncate) store.defer_truncate = true else try file.setLength(io, store.write_offset);
+        }
         return store;
+    }
+
+    pub fn flushTail(self: *Store) !void {
+        if (!self.defer_truncate) return;
+        const file = self.file orelse return;
+        try file.setLength(self.io, self.write_offset);
+        self.defer_truncate = false;
     }
     pub fn deinit(self: *Store) void {
         if (self.file) |file| file.close(self.io);
@@ -322,6 +371,13 @@ pub const Store = struct {
     fn writeSessionConfigSidecar(self: *Store, config: SessionConfig) !void {
         const path = try self.sessionConfigPath(self.allocator) orelse return;
         defer self.allocator.free(path);
+        const sidecar_existed = blk: {
+            _ = std.Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => break :blk false,
+                else => break :blk true,
+            };
+            break :blk true;
+        };
         var atomic = try std.Io.Dir.cwd().createFileAtomic(self.io, path, .{ .permissions = try files.privatePermissions(), .replace = true });
         defer atomic.deinit(self.io);
         try files.restrictPrivate(atomic.file);
@@ -333,6 +389,7 @@ pub const Store = struct {
         try atomic.file.writePositionalAll(self.io, "\n", encoded.len);
         try atomic.file.sync(self.io);
         try atomic.replace(self.io);
+        if (!sidecar_existed) self.owns_sidecar = true;
     }
 
     pub fn appendMessage(self: *Store, message: model.Message) ![]const u8 {
@@ -537,6 +594,7 @@ pub const Store = struct {
     fn writeEncodedRecord(self: *Store, encoded: []const u8) !void {
         if (self.failed) return error.SessionWriteFailed;
         const file = self.file orelse return;
+        if (self.defer_truncate) try self.flushTail();
         try checkRecordSize(encoded.len, self.write_offset);
         const line = try std.mem.concat(self.allocator, u8, &.{ encoded, "\n" });
         defer self.allocator.free(line);

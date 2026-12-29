@@ -73,6 +73,11 @@ pub const PersistTarget = struct {
     workspace_root: []const u8,
 };
 
+pub const RewindPathAuthorization = struct {
+    context: *anyopaque,
+    authorize: *const fn (context: *anyopaque, path: []const u8) anyerror!void,
+};
+
 pub const RewindOptions = struct {
     /// Workspace root used for canonical confinement and symlink rejection.
     workspace_root: []const u8,
@@ -89,6 +94,9 @@ pub const RewindOptions = struct {
     /// Optional persistence target so safety snapshots are committed and synced
     /// to disk before mutating workspace files.
     persist: ?PersistTarget = null,
+    /// Checked for every canonical target path (restore or delete) before any
+    /// mutation, safety capture, or persistence so a denial leaves disk intact.
+    authorize_write: ?RewindPathAuthorization = null,
 };
 
 pub const RewindSummary = struct {
@@ -1056,6 +1064,9 @@ pub const Store = struct {
         for (planned, 0..) |item, i| {
             validated_paths[i] = try validateWorkspaceTarget(gpa, io, canon_workspace, item.snap.rel_path);
             validated_filled += 1;
+        }
+        if (opts.authorize_write) |authorize| {
+            for (validated_paths[0..validated_filled]) |path| try authorize.authorize(authorize.context, path);
         }
 
         var summary: RewindSummary = .{

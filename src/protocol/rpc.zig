@@ -1083,7 +1083,9 @@ const Server = struct {
         try self.waitForWorker();
         const enabled_val = obj.get("enabled") orelse return self.failure(req, "InvalidParams", "Missing enabled boolean");
         if (enabled_val != .bool) return self.failure(req, "InvalidParams", "Expected boolean enabled");
-        self.h.setPlanMode(enabled_val.bool);
+        self.h.setPlanMode(enabled_val.bool) catch |err| {
+            return self.failure(req, @errorName(err), if (err == error.BackgroundTasksActive) "Cannot change mode while background jobs are running" else @errorName(err));
+        };
         const tool_names = try self.h.gpa.alloc([]const u8, self.h.enabled_tools.len);
         defer self.h.gpa.free(tool_names);
         for (self.h.enabled_tools, tool_names) |tool, *dst| dst.* = tool.definition.name;

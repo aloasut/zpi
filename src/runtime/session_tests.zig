@@ -479,3 +479,146 @@ test "session title persists across reload and tracks latest rename" {
     defer reopened.deinit();
     try std.testing.expectEqualStrings("Final Release Plan", reopened.title.?);
 }
+
+test "failed session materialize rolls back once and stays retryable" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/materialize.jsonl", .{&tmp.sub_path});
+    defer a.free(path);
+
+    // Record write fails after the file is created: the handle is closed once
+    // and the store returns to its staged state with no leftover file.
+    {
+        var store = try session.Store.deferred(a, io, path, "/workspace");
+        defer store.deinit();
+        const saved_allocator = store.allocator;
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        store.allocator = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, store.ensureMaterialized());
+        store.allocator = saved_allocator;
+        try std.testing.expect(store.file == null);
+        try std.testing.expect(store.pending_create);
+        try std.testing.expect(!store.failed);
+        try std.testing.expectEqual(@as(u64, 0), store.write_offset);
+        try std.testing.expectEqual(@as(u64, 0), store.file_inode);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+        try store.ensureMaterialized();
+        _ = try store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "retried" }} });
+    }
+
+    var reopened = try session.Store.open(a, io, path);
+    defer reopened.deinit();
+    const active = try reopened.activePath(a);
+    defer a.free(active);
+    try std.testing.expectEqual(@as(usize, 1), active.len);
+    try std.testing.expectEqualStrings("retried", active[0].message.content[0].text);
+
+    // Sidecar save failure after the session file is written also rolls back.
+    const sidecar_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sidecar.jsonl", .{&tmp.sub_path});
+    defer a.free(sidecar_path);
+    const sidecar_meta = try std.fmt.allocPrint(a, "{s}.config.json", .{sidecar_path});
+    defer a.free(sidecar_meta);
+    {
+        var store = try session.Store.deferred(a, io, sidecar_path, "/workspace");
+        defer store.deinit();
+        try store.setSessionConfig(.{ .provider = "fixture", .model = "m", .thinking = .off });
+        try std.Io.Dir.cwd().createDirPath(io, sidecar_meta);
+        var materialize_failed = false;
+        store.ensureMaterialized() catch {
+            materialize_failed = true;
+        };
+        try std.testing.expect(materialize_failed);
+        try std.testing.expect(store.file == null);
+        try std.testing.expect(store.pending_create);
+        try std.testing.expect(!store.failed);
+        try std.testing.expectEqual(@as(u64, 0), store.file_inode);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sidecar_path, .{}));
+        try std.Io.Dir.cwd().deleteTree(io, sidecar_meta);
+        try store.ensureMaterialized();
+        _ = try store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "after sidecar" }} });
+    }
+
+    var reopened_sidecar = try session.Store.open(a, io, sidecar_path);
+    defer reopened_sidecar.deinit();
+    try std.testing.expectEqualStrings("fixture", reopened_sidecar.session_config.?.provider);
+    try std.testing.expectEqualStrings("m", reopened_sidecar.session_config.?.model);
+}
+
+test "failed session materialize preserves pre-existing sidecar and never deletes new ones unmatched" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A valid 1024-byte provider/model pair of quote characters on a short path
+    // JSON-escapes to more than the 4096-byte sidecar cap, so the sidecar write
+    // fails with a normal allocator after the session file exists on every
+    // platform. Rollback must keep a pre-existing sidecar it never replaced.
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pre.jsonl", .{&tmp.sub_path});
+    defer a.free(path);
+    const sidecar = try std.fmt.allocPrint(a, "{s}.config.json", .{path});
+    defer a.free(sidecar);
+    if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    const original_sidecar = "{\"pre\":\"existing\"}\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sidecar, .data = original_sidecar });
+    const big_provider = try a.alloc(u8, 1024);
+    defer a.free(big_provider);
+    @memset(big_provider, '"');
+    const big_model = try a.alloc(u8, 1024);
+    defer a.free(big_model);
+    @memset(big_model, '"');
+
+    {
+        var store = try session.Store.deferred(a, io, path, "/workspace");
+        defer store.deinit();
+        try store.setSessionConfig(.{ .provider = big_provider, .model = big_model, .thinking = .off });
+        try std.testing.expectError(error.InvalidSessionConfig, store.ensureMaterialized());
+        try std.testing.expect(store.file == null);
+        try std.testing.expect(store.pending_create);
+        try std.testing.expect(!store.owns_sidecar);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+        const kept = try std.Io.Dir.cwd().readFileAlloc(io, sidecar, a, .limited(4096));
+        defer a.free(kept);
+        try std.testing.expectEqualStrings(original_sidecar, kept);
+        try store.setSessionConfig(.{ .provider = "fixture", .model = "m", .thinking = .off });
+        try store.ensureMaterialized();
+        try std.testing.expect(!store.owns_sidecar);
+        _ = try store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "after retry" }} });
+    }
+    {
+        var reopened = try session.Store.open(a, io, path);
+        defer reopened.deinit();
+        try std.testing.expectEqualStrings("fixture", reopened.session_config.?.provider);
+        try std.testing.expectEqualStrings("m", reopened.session_config.?.model);
+    }
+
+    // A sidecar absent before materialization is created only by this store;
+    // a failed attempt leaves no sidecar behind and records ownership on success.
+    const fresh_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/fresh.jsonl", .{&tmp.sub_path});
+    defer a.free(fresh_path);
+    const fresh_sidecar = try std.fmt.allocPrint(a, "{s}.config.json", .{fresh_path});
+    defer a.free(fresh_sidecar);
+    {
+        var store = try session.Store.deferred(a, io, fresh_path, "/workspace");
+        defer store.deinit();
+        try store.setSessionConfig(.{ .provider = big_provider, .model = big_model, .thinking = .off });
+        try std.testing.expectError(error.InvalidSessionConfig, store.ensureMaterialized());
+        try std.testing.expect(!store.owns_sidecar);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, fresh_path, .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, fresh_sidecar, .{}));
+
+        try store.setSessionConfig(.{ .provider = "fixture", .model = "fresh", .thinking = .high, .explicit_thinking = true });
+        try store.ensureMaterialized();
+        try std.testing.expect(store.owns_sidecar);
+        _ = try store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "fresh materialized" }} });
+    }
+    {
+        var reopened = try session.Store.open(a, io, fresh_path);
+        defer reopened.deinit();
+        try std.testing.expectEqualStrings("fresh", reopened.session_config.?.model);
+        try std.testing.expect(reopened.session_config.?.explicit_thinking);
+        try std.testing.expectEqual(model.ThinkingLevel.high, reopened.session_config.?.thinking);
+    }
+}

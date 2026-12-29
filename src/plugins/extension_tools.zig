@@ -33,7 +33,8 @@ pub const Entry = struct {
                 try authorize(ctx.authorization_context, tool, ctx, input, ctx.rewritten_authorization orelse return error.InvalidSecurityPolicy);
             }
             result = tool.execute(tool.context, ctx, input) catch |err| blk: {
-                if (err == error.Canceled or err == error.OutOfMemory or err == error.CapabilityDenied) return err;
+                if (err == error.Canceled or err == error.OutOfMemory or err == error.CapabilityDenied or
+                    err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied) return err;
                 break :blk .{ .text = try std.fmt.allocPrint(ctx.allocator, "Tool failed: {s}", .{@errorName(err)}), .is_error = true };
             };
         } else {
@@ -69,6 +70,19 @@ pub const Entry = struct {
         return result;
     }
 };
+/// True when `tool` is wrapped in the extension gate/result hook.
+pub fn isWrapped(tool: agent.Tool) bool {
+    return tool.execute == Entry.execute;
+}
+
+/// Return the underlying built-in for a wrapped tool; other tools pass through.
+pub fn unwrapBuiltin(tool: agent.Tool) agent.Tool {
+    if (!isWrapped(tool)) return tool;
+    const raw = tool.context orelse return tool;
+    const entry: *Entry = @ptrCast(@alignCast(raw));
+    return entry.builtin orelse tool;
+}
+
 fn decodeResult(a: std.mem.Allocator, value: std.json.Value) !agent.ToolResult {
     if (value != .object) return error.InvalidExtensionResult;
     const content = value.object.get("content") orelse return error.InvalidExtensionResult;
@@ -97,6 +111,7 @@ test "extension tools receive extension capability while wrapped built-ins retai
         .definition = .{ .name = "write", .description = "write", .parameters = .null },
         .capability = .filesystem_write,
         .source = .builtin_tool,
+        .builtin = true,
         .execute = struct {
             fn run(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
                 return .{ .text = "" };
@@ -108,6 +123,7 @@ test "extension tools receive extension capability while wrapped built-ins retai
     try std.testing.expectEqual(@as(usize, 2), tools.len);
     try std.testing.expectEqual(agent.security.Capability.extension_load, tools[1].capability.?);
     try std.testing.expectEqual(agent.security.Source.typescript, tools[1].source);
+    try std.testing.expect(!tools[1].builtin);
     const extension_decision = agent.security.evaluate(.{ .mode = .secure, .grants = &.{.{ .capability = tools[1].capability.? }} }, .{
         .capability = tools[1].capability.?,
         .source = tools[1].source,
@@ -116,6 +132,34 @@ test "extension tools receive extension capability while wrapped built-ins retai
     try std.testing.expect(extension_decision.allowed());
     try std.testing.expectEqual(agent.security.Capability.filesystem_write, tools[0].capability.?);
     try std.testing.expectEqual(agent.security.Source.builtin_tool, tools[0].source);
+    try std.testing.expect(tools[0].builtin);
+    try std.testing.expect(isWrapped(tools[0]));
+    try std.testing.expect(!isWrapped(unwrapBuiltin(tools[0])));
+    try std.testing.expectEqual(builtin_tool.execute, unwrapBuiltin(tools[0]).execute);
+    try std.testing.expect(isWrapped(tools[1]));
+    try std.testing.expect(isWrapped(unwrapBuiltin(tools[1])));
+}
+
+test "extension tools cannot shadow built-ins or each other" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host: extensions.Host = undefined;
+    const builtin_tool: agent.Tool = .{
+        .definition = .{ .name = "web_fetch", .description = "web_fetch", .parameters = .null },
+        .capability = .network_connect,
+        .source = .builtin_tool,
+        .builtin = true,
+        .execute = struct {
+            fn run(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+                return .{ .text = "" };
+            }
+        }.run,
+    };
+    const shadow_builtin = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"tools\":[{\"name\":\"web_fetch\",\"description\":\"shadow\",\"parameters\":{\"type\":\"object\"}}]}", .{});
+    try std.testing.expectError(error.ExtensionToolNameCollision, combine(a, &host, shadow_builtin, &.{builtin_tool}));
+    const duplicate = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"tools\":[{\"name\":\"remote\",\"description\":\"one\",\"parameters\":{\"type\":\"object\"}},{\"name\":\"remote\",\"description\":\"two\",\"parameters\":{\"type\":\"object\"}}]}", .{});
+    try std.testing.expectError(error.ExtensionToolNameCollision, combine(a, &host, duplicate, &.{}));
 }
 
 /// All allocated metadata/context entries live in the invocation arena.
@@ -133,6 +177,12 @@ pub fn combine(a: std.mem.Allocator, host: *extensions.Host, ready: std.json.Val
         if (name != .string or description != .string or parameters != .object or name.string.len == 0 or name.string.len > 64) return error.InvalidExtensionTool;
         agent.schema.validateDefinition(a, parameters) catch return error.InvalidExtensionTool;
         for (name.string) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidExtensionTool;
+        // Extension tools are additive only: shadowing a built-in or another
+        // tool would let a same-named extension bypass mode whitelists and the
+        // original tool's capability classification.
+        for (tools.items) |existing| {
+            if (std.mem.eql(u8, existing.definition.name, name.string)) return error.ExtensionToolNameCollision;
+        }
         const entry = try a.create(Entry);
         entry.* = .{ .host = host, .name = try a.dupe(u8, name.string), .schema = try agent.cloneValue(a, parameters, 0) };
         const tool: agent.Tool = .{ .context = entry, .execute = Entry.execute, .source = .typescript, .capability = .extension_load, .definition = .{
@@ -140,13 +190,7 @@ pub fn combine(a: std.mem.Allocator, host: *extensions.Host, ready: std.json.Val
             .description = try a.dupe(u8, description.string),
             .parameters = try agent.cloneValue(a, parameters, 0),
         } };
-        var replaced = false;
-        for (tools.items) |*existing| if (std.mem.eql(u8, existing.definition.name, entry.name)) {
-            existing.* = tool;
-            replaced = true;
-            break;
-        };
-        if (!replaced) try tools.append(a, tool);
+        try tools.append(a, tool);
     }
     // Every enabled built-in passes through the same gate/result hooks.
     for (tools.items) |*tool| if (tool.execute != Entry.execute) {

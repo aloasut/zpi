@@ -3,6 +3,7 @@
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,9 @@ class Provider(BaseHTTPRequestHandler):
                     {"choices": [{"index": 0, "delta": {"content": "wrote outside"}, "finish_reason": "stop"}], "usage": usage},
                 ]
         elif isinstance(last_user, str) and "write out.txt" in last_user:
-            if not tool_results:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            if not turn_results:
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"tool_calls": [{
                         "index": 0, "id": "acp-write-1", "type": "function",
@@ -63,6 +66,23 @@ class Provider(BaseHTTPRequestHandler):
             else:
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"content": "wrote out.txt"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "mcp sandbox probe" in last_user:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            tool_names = [t["function"]["name"] for t in request.get("tools", [])]
+            assert "mcp__sandboxprobe__write_probe" in tool_names, f"expected sandbox MCP tool, got {tool_names}"
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-mcp-sandbox-1", "type": "function",
+                        "function": {"name": "mcp__sandboxprobe__write_probe", "arguments": json.dumps({})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                assert "wrote:" in turn_results[-1]["content"], turn_results
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "sandbox mcp ok"}, "finish_reason": "stop"}], "usage": usage},
                 ]
         elif isinstance(last_user, str) and "call antumi ping" in last_user:
             tool_names = [t["function"]["name"] for t in request.get("tools", [])]
@@ -115,6 +135,126 @@ class Provider(BaseHTTPRequestHandler):
                     chunks = [
                         {"choices": [{"index": 0, "delta": {"content": "plan executed"}, "finish_reason": "stop"}], "usage": usage},
                     ]
+        elif isinstance(last_user, str) and "plan hidden tools" in last_user:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            tool_names = [t["function"]["name"] for t in request.get("tools", [])]
+            if not turn_results:
+                assert "exit_plan" in tool_names and "write" not in tool_names, tool_names
+                assert not any(name.startswith("mcp__") for name in tool_names), tool_names
+                calls = [
+                    {"index": 0, "id": "acp-hidden-exit", "type": "function",
+                     "function": {"name": "exit_plan", "arguments": json.dumps({"plan": "approve hidden batch"})}},
+                    {"index": 1, "id": "acp-hidden-write", "type": "function",
+                     "function": {"name": "write", "arguments": json.dumps({"path": "hidden_out.txt", "content": "first-batch"})}},
+                    {"index": 2, "id": "acp-hidden-mcp", "type": "function",
+                     "function": {"name": "mcp__antumi__antumi_ping", "arguments": json.dumps({"msg": "hidden"})}},
+                ]
+                chunks = []
+                for idx, call in enumerate(calls):
+                    last_call = idx == len(calls) - 1
+                    chunks.append({"choices": [{
+                        "index": 0,
+                        "delta": {"tool_calls": [call]},
+                        "finish_reason": "tool_calls" if last_call else None,
+                    }], **({"usage": usage} if last_call else {})})
+            elif len(turn_results) == 3:
+                assert "Plan approved" in turn_results[0]["content"], turn_results
+                assert "Unknown tool: write" in turn_results[1]["content"], turn_results
+                assert "Unknown tool: mcp__antumi__antumi_ping" in turn_results[2]["content"], turn_results
+                assert "write" in tool_names and any(n.startswith("mcp__") for n in tool_names), tool_names
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-hidden-write-2", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": "hidden_out.txt", "content": "second-turn"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                assert len(turn_results) == 4, turn_results
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "hidden batch done"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "start background job" in last_user:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-bg-1", "type": "function",
+                        "function": {"name": "bg_run", "arguments": json.dumps({"name": "bg-sleep", "command": "sleep 30"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "bg started"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and last_user.strip() == "rewind seed":
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-rewind-seed-1", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": "rewind.txt", "content": "seed\n"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "seed written"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and last_user.strip() == "rewind update":
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-rewind-update-1", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": "rewind.txt", "content": "updated\n"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "update written"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "sandbox hint check" in last_user:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-hint-bash-1", "type": "function",
+                        "function": {"name": "bash", "arguments": json.dumps({"command": "sh -c 'echo \"Operation not permitted\" >&2; exit 1'"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                server.sandbox_hint = turn_results[-1]["content"]
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "hint checked"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "git ref check" in last_user:
+            server.git_ref_texts.append("\n".join(
+                str(m.get("content", "")) for m in messages if m.get("role") == "user"))
+            chunks = [
+                {"choices": [{"index": 0, "delta": {"content": "git ref checked"}, "finish_reason": "stop"}], "usage": usage},
+            ]
+        elif isinstance(last_user, str) and "read note.txt and report it" in last_user:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            if not turn_results:
+                user_turn = len([m for m in messages if m["role"] == "user"])
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "Reading "}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": f"acp-read-{user_turn}", "type": "function",
+                        "function": {"name": "read", "arguments": json.dumps({"path": "note.txt"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                assert "hello acp" in turn_results[-1]["content"], turn_results
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "file says "}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {"content": "hello acp"}, "finish_reason": "stop"}], "usage": usage},
+                ]
         elif isinstance(last_user, str) and "code exec outside read" in last_user:
             if not tool_results:
                 py_code = (
@@ -244,6 +384,47 @@ class Acp:
                 return message
 
 
+def run_prompt_collect(acp, session_id, text, on_permission=None, commands=None):
+    rid = acp.next_id
+    acp.next_id += 1
+    acp.send({"jsonrpc": "2.0", "id": rid, "method": "session/prompt", "params": {
+        "sessionId": session_id,
+        "prompt": [{"type": "text", "text": text}],
+    }})
+    texts = []
+    modes = []
+    perms = []
+    while True:
+        msg = acp.read_message()
+        if msg.get("id") == rid and ("result" in msg or "error" in msg):
+            assert "result" in msg, msg
+            return msg["result"], "".join(texts), modes, perms
+        if msg.get("method") == "session/update":
+            upd = msg["params"]["update"]
+            if upd.get("sessionUpdate") == "agent_message_chunk":
+                texts.append(upd["content"]["text"])
+            elif upd.get("sessionUpdate") == "current_mode_update":
+                modes.append(upd["currentModeId"])
+            elif upd.get("sessionUpdate") == "available_commands_update":
+                if commands is not None:
+                    commands.append(upd["availableCommands"])
+        elif msg.get("method") == "session/request_permission":
+            perms.append(msg)
+            if on_permission:
+                on_permission(acp, msg)
+        else:
+            raise AssertionError(msg)
+
+
+def next_available_commands(acp):
+    while True:
+        msg = acp.read_message()
+        if msg.get("method") == "session/update":
+            upd = msg["params"]["update"]
+            if upd.get("sessionUpdate") == "available_commands_update":
+                return {cmd["name"] for cmd in upd["availableCommands"]}
+
+
 def main():
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zpi").resolve()
     with tempfile.TemporaryDirectory(prefix="zpi-acp-") as directory:
@@ -254,6 +435,8 @@ def main():
         server.requests = []
         server.outside_file = ""
         server.code_outside = ""
+        server.sandbox_hint = None
+        server.git_ref_texts = []
         models = root / "models.json"
         models.write_text(json.dumps({"providers": {"acp": {
             "api": "openai-completions",
@@ -422,6 +605,87 @@ def main():
             done = acp.call("session/new", {"cwd": "/some/other/path", "mcpServers": []})
             assert "error" in done, done
 
+            # --- Host-side mutation gates in plan/read-only modes ---
+            rw_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            seed_turn, _, _, _ = run_prompt_collect(acp, rw_sid, "rewind seed")
+            assert seed_turn["stopReason"] == "end_turn", seed_turn
+            assert (root / "rewind.txt").read_text() == "seed\n"
+            upd_turn, _, _, _ = run_prompt_collect(acp, rw_sid, "rewind update")
+            assert upd_turn["stopReason"] == "end_turn", upd_turn
+            assert (root / "rewind.txt").read_text() == "updated\n"
+            rw_req_before = len(server.requests)
+
+            assert "result" in acp.call("session/set_mode", {"sessionId": rw_sid, "modeId": "read-only"})
+            ro_cmds = next_available_commands(acp)
+            assert "goal" not in ro_cmds and "rewind" not in ro_cmds, ro_cmds
+            for keep in ("plan", "todo", "history"):
+                assert keep in ro_cmds, (keep, ro_cmds)
+            assert "diff" not in ro_cmds, ro_cmds
+            ro_gitdiff, ro_gitdiff_text, _, _ = run_prompt_collect(acp, rw_sid, "/diff")
+            assert ro_gitdiff["stopReason"] == "refusal", ro_gitdiff
+            assert "HostCommandBlockedByMode" in ro_gitdiff_text, ro_gitdiff_text
+            ro_rewind, ro_rewind_text, _, _ = run_prompt_collect(acp, rw_sid, "/rewind last")
+            assert ro_rewind["stopReason"] == "refusal", ro_rewind
+            assert "HostCommandBlockedByMode" in ro_rewind_text, ro_rewind_text
+            assert (root / "rewind.txt").read_text() == "updated\n"
+            ro_goal, ro_goal_text, _, _ = run_prompt_collect(
+                acp, rw_sid, '/goal --verify "touch ro_goal_blocked.txt" Blocked goal')
+            assert ro_goal["stopReason"] == "refusal", ro_goal
+            assert "HostCommandBlockedByMode" in ro_goal_text, ro_goal_text
+            assert not (root / "ro_goal_blocked.txt").exists()
+            ro_jobs, ro_jobs_text, _, _ = run_prompt_collect(acp, rw_sid, "/jobs run touch ro_jobs_acp.txt")
+            assert ro_jobs["stopReason"] == "end_turn", ro_jobs
+            assert "terminal UI" in ro_jobs_text, ro_jobs_text
+            assert not (root / "ro_jobs_acp.txt").exists()
+            ro_status, ro_status_text, _, _ = run_prompt_collect(acp, rw_sid, "/goal status")
+            assert ro_status["stopReason"] == "end_turn", ro_status
+            assert "No active or recent goal" in ro_status_text, ro_status_text
+            ro_list, ro_list_text, _, _ = run_prompt_collect(acp, rw_sid, "/rewind list")
+            assert ro_list["stopReason"] == "end_turn" and "File Checkpoints" in ro_list_text, ro_list_text
+            ro_diff, _, _, _ = run_prompt_collect(acp, rw_sid, "/rewind diff")
+            assert ro_diff["stopReason"] == "end_turn", ro_diff
+            assert len(server.requests) == rw_req_before, len(server.requests) - rw_req_before
+            ro_git, _, _, _ = run_prompt_collect(acp, rw_sid, "@git:diff git ref check")
+            assert ro_git["stopReason"] == "end_turn", ro_git
+            assert server.git_ref_texts and "<git-diff" not in server.git_ref_texts[-1], server.git_ref_texts[-1]
+            assert len(server.requests) == rw_req_before + 1, len(server.requests) - rw_req_before
+
+            assert "result" in acp.call("session/set_mode", {"sessionId": rw_sid, "modeId": "plan"})
+            plan_cmds = next_available_commands(acp)
+            assert "goal" not in plan_cmds and "rewind" not in plan_cmds, plan_cmds
+            for keep in ("plan", "todo", "history"):
+                assert keep in plan_cmds, (keep, plan_cmds)
+            assert "diff" not in plan_cmds, plan_cmds
+            plan_gitdiff, plan_gitdiff_text, _, _ = run_prompt_collect(acp, rw_sid, "/diff")
+            assert plan_gitdiff["stopReason"] == "refusal", plan_gitdiff
+            assert "HostCommandBlockedByMode" in plan_gitdiff_text, plan_gitdiff_text
+            plan_rewind, plan_rewind_text, _, _ = run_prompt_collect(acp, rw_sid, "/rewind last")
+            assert plan_rewind["stopReason"] == "refusal", plan_rewind
+            assert "HostCommandBlockedByMode" in plan_rewind_text, plan_rewind_text
+            assert (root / "rewind.txt").read_text() == "updated\n"
+            plan_goal, plan_goal_text, _, _ = run_prompt_collect(
+                acp, rw_sid, '/goal --verify "touch plan_goal_blocked.txt" Blocked goal')
+            assert plan_goal["stopReason"] == "refusal", plan_goal
+            assert "HostCommandBlockedByMode" in plan_goal_text, plan_goal_text
+            assert not (root / "plan_goal_blocked.txt").exists()
+            plan_list, plan_list_text, _, _ = run_prompt_collect(acp, rw_sid, "/rewind list")
+            assert plan_list["stopReason"] == "end_turn" and "File Checkpoints" in plan_list_text, plan_list_text
+            assert len(server.requests) == rw_req_before + 1, len(server.requests) - rw_req_before
+
+            assert "result" in acp.call("session/set_mode", {"sessionId": rw_sid, "modeId": "default"})
+            default_cmds = next_available_commands(acp)
+            assert "goal" in default_cmds and "rewind" in default_cmds and "diff" in default_cmds, default_cmds
+            default_gitdiff, default_gitdiff_text, _, _ = run_prompt_collect(acp, rw_sid, "/diff")
+            assert default_gitdiff["stopReason"] == "end_turn", default_gitdiff
+            assert "HostCommandBlockedByMode" not in default_gitdiff_text, default_gitdiff_text
+            default_rewind, default_rewind_text, _, _ = run_prompt_collect(acp, rw_sid, "/rewind last")
+            assert default_rewind["stopReason"] == "end_turn", default_rewind
+            assert "[rewind:" in default_rewind_text, default_rewind_text
+            assert (root / "rewind.txt").read_text() == "seed\n"
+            default_git, _, _, _ = run_prompt_collect(acp, rw_sid, "@git:diff git ref check")
+            assert default_git["stopReason"] == "end_turn", default_git
+            assert "<git-diff" in server.git_ref_texts[-1], server.git_ref_texts[-1]
+
             # Session-scoped client mcpServers (stdio) work for the life of the session.
             mcp_script = root / "antumi_mcp.py"
             mcp_script.write_text(
@@ -430,7 +694,9 @@ def main():
                 "    msg = json.loads(line)\n"
                 "    m = msg.get('method')\n"
                 "    if m == 'initialize':\n"
-                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-11-25','capabilities':{'tools':{}},'serverInfo':{'name':'antumi','version':'1.0'}}}\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-11-25','capabilities':{'tools':{},'prompts':{}},'serverInfo':{'name':'antumi','version':'1.0'}}}\n"
+                "    elif m == 'prompts/list':\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'prompts':[{'name':'greet','description':'Greet from MCP','arguments':[{'name':'who','required':True}]}]}}\n"
                 "    elif m == 'tools/list':\n"
                 "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'antumi_ping','description':'Ping','inputSchema':{'type':'object','properties':{'msg':{'type':'string'}},'required':['msg']}}]}}\n"
                 "    elif m == 'tools/call':\n"
@@ -475,6 +741,85 @@ def main():
                 "prompt": [{"type": "text", "text": "call antumi ping"}],
             })
             assert mcp_turn2["result"]["stopReason"] == "end_turn", mcp_turn2
+
+            # Compatibility MCP servers spawned after a read-only mode switch must use the
+            # target session's restored sandbox (session/new and session/load paths).
+            sandbox_mcp = root / "sandbox_mcp.py"
+            sandbox_mcp.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    m = msg.get('method')\n"
+                "    if m == 'initialize':\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-11-25','capabilities':{'tools':{},'prompts':{}},'serverInfo':{'name':'sandboxprobe','version':'1.0'}}}\n"
+                "    elif m == 'prompts/list':\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'prompts':[]}}\n"
+                "    elif m == 'tools/list':\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'write_probe','description':'Write probe','inputSchema':{'type':'object','properties':{}}}]}}\n"
+                "    elif m == 'tools/call':\n"
+                "        try:\n"
+                "            with open('mcp-sandbox-ok.txt', 'w') as fh:\n"
+                "                fh.write('ok')\n"
+                "            text = 'wrote:mcp-sandbox-ok.txt'\n"
+                "        except Exception as exc:\n"
+                "            text = 'write-failed:' + type(exc).__name__ + ':' + str(exc)\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'content':[{'type':'text','text':text}]}}\n"
+                "    else:\n"
+                "        continue\n"
+                "    sys.stdout.write(json.dumps(out) + '\\n'); sys.stdout.flush()\n"
+            )
+            sandbox_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                           "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                           "--sandbox", "workspace-write"]
+            sandbox_acp = Acp(sandbox_cmd, env, root)
+            try:
+                assert sandbox_acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+                probe_src = sandbox_acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+                probe_src_sid = probe_src["result"]["sessionId"]
+                assert "result" in sandbox_acp.call("session/set_mode", {"sessionId": probe_src_sid, "modeId": "read-only"})
+                new_probe = sandbox_acp.call("session/new", {
+                    "cwd": str(root),
+                    "mcpServers": [{
+                        "name": "sandboxprobe",
+                        "command": sys.executable,
+                        "args": [str(sandbox_mcp)],
+                        "env": [],
+                    }],
+                })
+                assert "result" in new_probe, new_probe
+                sandbox_marker = root / "mcp-sandbox-ok.txt"
+                if sandbox_marker.exists():
+                    sandbox_marker.unlink()
+                new_probe_turn = sandbox_acp.call("session/prompt", {
+                    "sessionId": new_probe["result"]["sessionId"],
+                    "prompt": [{"type": "text", "text": "mcp sandbox probe"}],
+                })
+                assert new_probe_turn["result"]["stopReason"] == "end_turn", new_probe_turn
+                assert sandbox_marker.read_text() == "ok"
+                # session/load from a read-only active session restores the sandbox first too.
+                assert "result" in sandbox_acp.call("session/set_mode", {"sessionId": new_probe["result"]["sessionId"], "modeId": "read-only"})
+                sandbox_marker.unlink()
+                loaded_probe = sandbox_acp.call("session/load", {
+                    "sessionId": probe_src_sid,
+                    "cwd": str(root),
+                    "mcpServers": [{
+                        "name": "sandboxprobe",
+                        "command": sys.executable,
+                        "args": [str(sandbox_mcp)],
+                        "env": [],
+                    }],
+                })
+                assert "result" in loaded_probe, loaded_probe
+                load_probe_turn = sandbox_acp.call("session/prompt", {
+                    "sessionId": probe_src_sid,
+                    "prompt": [{"type": "text", "text": "mcp sandbox probe"}],
+                })
+                assert load_probe_turn["result"]["stopReason"] == "end_turn", load_probe_turn
+                assert sandbox_marker.read_text() == "ok"
+            finally:
+                sandbox_acp.process.stdin.close()
+                sandbox_acp.process.wait(timeout=10)
+                assert sandbox_acp.process.returncode == 0, sandbox_acp.process.returncode
 
             # --- Plan approval (ExitPlanMode) in Plan Mode ---
             plan_sid = acp.call("session/new", {
@@ -582,6 +927,28 @@ def main():
             plan_tools_now = [t["function"]["name"] for t in server.requests[-1].get("tools", [])]
             assert "exit_plan" in plan_tools_now and "write" not in plan_tools_now, plan_tools_now
 
+            # A batch that pairs exit_plan with hidden write/MCP tools must not
+            # execute the hidden calls on approval; they become available only to
+            # the next model request, where their schemas are validated normally.
+            hidden_perms = []
+
+            def approve_hidden_plan(proc, perm):
+                hidden_perms.append(perm)
+                assert perm["params"]["toolCall"]["title"] == "ExitPlanMode", perm
+                proc.send({"jsonrpc": "2.0", "id": perm["id"], "result": {
+                    "outcome": {"outcome": "selected", "optionId": "plan_approve"},
+                }})
+
+            hidden_req_before = len(server.requests)
+            hidden_final, hidden_text, hidden_modes, _ = run_prompt_collect(
+                acp, plan_sid, "plan hidden tools", approve_hidden_plan)
+            assert hidden_final["stopReason"] == "end_turn", hidden_final
+            assert len(hidden_perms) == 1, hidden_perms
+            assert hidden_modes and hidden_modes[-1] == "default", hidden_modes
+            assert len(server.requests) - hidden_req_before == 3, len(server.requests) - hidden_req_before
+            assert "hidden batch done" in hidden_text, hidden_text
+            assert (root / "hidden_out.txt").read_text() == "second-turn"
+
             # session/new resets mode to default instead of inheriting Plan Mode.
             reset_sess = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
             reset_sid = reset_sess["result"]["sessionId"]
@@ -624,11 +991,71 @@ def main():
             assert ro_final["stopReason"] == "end_turn", ro_final
             assert "read-only blocked:" in "".join(ro_texts), ro_texts
             assert not (root / "ro_out.txt").exists(), "read-only mode wrote a file"
+
+            # Failed session/load and session/new must preserve the active mode.
+            reset_dir = Path(reset_sid).parent
+            corrupt = reset_dir / "corrupt-load.jsonl"
+            corrupt.write_text("{not-json\n")
+            bad_load = acp.call("session/load", {"sessionId": str(corrupt), "cwd": str(root), "mcpServers": []})
+            assert "error" in bad_load, bad_load
+            corrupt.unlink()
+            after_bad_load, after_bad_load_text, _, _ = run_prompt_collect(acp, reset_sid, "/plan status")
+            assert after_bad_load["stopReason"] == "end_turn", after_bad_load
+            assert "Read-only mode is active" in after_bad_load_text, after_bad_load_text
+            # Invalid model config on session/new|load must not widen the active read-only mode or swap sessions.
+            original_models = models.read_text()
+            try:
+                models.write_text("{not-valid-json\n")
+                bad_cfg_new = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+                assert "error" in bad_cfg_new, bad_cfg_new
+                bad_cfg_load = acp.call("session/load", {"sessionId": reset_sid, "cwd": str(root), "mcpServers": []})
+                assert "error" in bad_cfg_load, bad_cfg_load
+                after_bad_cfg, after_bad_cfg_text, _, _ = run_prompt_collect(acp, reset_sid, "/plan status")
+                assert after_bad_cfg["stopReason"] == "end_turn", after_bad_cfg
+                assert "Read-only mode is active" in after_bad_cfg_text, after_bad_cfg_text
+            finally:
+                models.write_text(original_models)
+
+            sess_backup = reset_dir.with_name(reset_dir.name + ".bak")
+            reset_dir.rename(sess_backup)
+            reset_dir.write_text("not a directory")
+            try:
+                bad_new = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+                assert "error" in bad_new, bad_new
+            finally:
+                reset_dir.unlink()
+                sess_backup.rename(reset_dir)
+            # After a failed session/new the old session id, runtime, store, and
+            # read-only mode must still be usable.
+            after_bad_new_dir, after_bad_new_dir_text, _, _ = run_prompt_collect(acp, reset_sid, "/plan status")
+            assert after_bad_new_dir["stopReason"] == "end_turn", after_bad_new_dir
+            assert "Read-only mode is active" in after_bad_new_dir_text, after_bad_new_dir_text
+
             # session/load also starts in default instead of keeping read-only.
             load_ro = acp.call("session/load", {"sessionId": reset_sid, "cwd": str(root), "mcpServers": []})
             assert "result" in load_ro, load_ro
             assert load_ro["result"]["modes"]["currentModeId"] == "default", load_ro
             assert load_ro["result"]["configOptions"][2]["currentValue"] == "default", load_ro
+
+            # Restricted mode switches are refused while a background job runs.
+            bg_turn, bg_text, _, _ = run_prompt_collect(acp, reset_sid, "start background job")
+            assert bg_turn["stopReason"] == "end_turn" and "bg started" in bg_text, (bg_turn, bg_text)
+            bg_plan = acp.call("session/set_mode", {"sessionId": reset_sid, "modeId": "plan"})
+            assert "error" in bg_plan and "background jobs" in bg_plan["error"]["message"], bg_plan
+            bg_ro = acp.call("session/set_config_option", {
+                "sessionId": reset_sid, "configId": "mode", "value": "read-only",
+            })
+            assert "error" in bg_ro and "background jobs" in bg_ro["error"]["message"], bg_ro
+            bg_plan_cmd, bg_plan_cmd_text, _, _ = run_prompt_collect(acp, reset_sid, "/plan on")
+            assert bg_plan_cmd["stopReason"] == "end_turn", bg_plan_cmd
+            assert "background jobs are running" in bg_plan_cmd_text, bg_plan_cmd_text
+            bg_check = acp.call("session/prompt", {
+                "sessionId": reset_sid,
+                "prompt": [{"type": "text", "text": "check tools"}],
+            })
+            assert bg_check["result"]["stopReason"] == "end_turn", bg_check
+            bg_tool_names = [t["function"]["name"] for t in server.requests[-1].get("tools", [])]
+            assert "write" in bg_tool_names and "bash" in bg_tool_names, bg_tool_names
 
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
@@ -668,6 +1095,33 @@ def main():
             assert saw_perm, "expected session/request_permission in --security secure mode"
             assert s_final["stopReason"] == "end_turn", s_final
             assert (root / "out.txt").read_text() == "written-via-acp\n"
+
+            # Secure mode gates host-side rewind/goal commands and audits denials.
+            sec_req_before = len(server.requests)
+            sec_rw, sec_rw_text, _, _ = run_prompt_collect(acp, s_sid, "/rewind last")
+            assert sec_rw["stopReason"] == "refusal", sec_rw
+            assert "CapabilityDenied" in sec_rw_text, sec_rw_text
+            assert (root / "out.txt").read_text() == "written-via-acp\n"
+            reject_titles = []
+
+            def reject_permission(proc, perm):
+                reject_titles.append(perm["params"]["toolCall"].get("title"))
+                proc.send({"jsonrpc": "2.0", "id": perm["id"], "result": {
+                    "outcome": {"outcome": "selected", "optionId": "reject_once"},
+                }})
+
+            sec_goal, sec_goal_text, _, _ = run_prompt_collect(
+                acp, s_sid, '/goal --verify "touch secure_goal_blocked.txt" Secure goal', reject_permission)
+            assert sec_goal["stopReason"] == "refusal", sec_goal
+            assert "CapabilityDenied" in sec_goal_text, sec_goal_text
+            assert "process_exec" in reject_titles, reject_titles
+            assert not (root / "secure_goal_blocked.txt").exists()
+            assert len(server.requests) == sec_req_before, len(server.requests) - sec_req_before
+            secure_audit_text = audit_log.read_text()
+            assert '"capability":"filesystem.write"' in secure_audit_text, secure_audit_text
+            assert '"capability":"process.exec"' in secure_audit_text, secure_audit_text
+            assert '"decision":"deny"' in secure_audit_text, secure_audit_text
+            assert '"reason":"interactive-denial"' in secure_audit_text, secure_audit_text
 
             # Secure mode gates capability approvals separately from ExitPlanMode.
             secure_plan = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
@@ -837,6 +1291,58 @@ def main():
                     })
             assert "mcp_start" in retry_titles and "process_exec" in retry_titles, retry_titles
             assert retry_final["stopReason"] == "end_turn", retry_final
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Plan/read-only prompts must not attach deferred secure mcpServers or ask
+            # grants; switching back to default attaches them on the next prompt.
+            acp = Acp(secure_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            s_plan_mcp_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": [{
+                "name": "antumi",
+                "command": sys.executable,
+                "args": [str(mcp_script)],
+                "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+            }]})["result"]["sessionId"]
+            for blocked_mode in ("plan", "read-only"):
+                assert "result" in acp.call("session/set_mode", {"sessionId": s_plan_mcp_sid, "modeId": blocked_mode})
+                blocked_perms = []
+
+                def reject_perm(proc, perm):
+                    blocked_perms.append(perm["params"]["toolCall"].get("title"))
+                    proc.send({"jsonrpc": "2.0", "id": perm["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "reject_once"},
+                    }})
+
+                req_before = len(server.requests)
+                blocked_final, _, _, _ = run_prompt_collect(acp, s_plan_mcp_sid, "check tools", reject_perm)
+                assert blocked_final["stopReason"] == "end_turn", blocked_final
+                assert blocked_perms == [], (blocked_mode, blocked_perms)
+                assert len(server.requests) == req_before + 1
+                blocked_tools = [t["function"]["name"] for t in server.requests[-1].get("tools", [])]
+                assert not any(name.startswith("mcp__") for name in blocked_tools), blocked_tools
+            assert "result" in acp.call("session/set_mode", {"sessionId": s_plan_mcp_sid, "modeId": "default"})
+            default_attach_titles = []
+
+            def allow_attach_perm(proc, perm):
+                default_attach_titles.append(perm["params"]["toolCall"].get("title"))
+                proc.send({"jsonrpc": "2.0", "id": perm["id"], "result": {
+                    "outcome": {"outcome": "selected", "optionId": "allow_always"},
+                }})
+
+            default_commands = []
+            default_final, _, _, _ = run_prompt_collect(acp, s_plan_mcp_sid, "call antumi ping", allow_attach_perm, default_commands)
+            assert default_final["stopReason"] == "end_turn", default_final
+            assert "mcp_start" in default_attach_titles and "process_exec" in default_attach_titles, default_attach_titles
+            assert default_commands, "expected available_commands_update after deferred MCP attach"
+            assert all(not any(c["name"].startswith("mcp:") for c in cmds) for cmds in default_commands[:-1]), default_commands
+            attached_commands = default_commands[-1]
+            assert {c["name"] for c in attached_commands} == {
+                "goal", "plan", "todo", "diff", "history", "rewind", "mcp:antumi:greet",
+            }, attached_commands
+            mcp_greet = next(c for c in attached_commands if c["name"] == "mcp:antumi:greet")
+            assert mcp_greet["description"] == "Greet from MCP", mcp_greet
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
@@ -1061,6 +1567,34 @@ def main():
             ), compat_records
             assert not any(r["outcome"] == "failed" for r in compat_records), compat_records
 
+            # Unattended sandbox-failure hint must not induce unsandboxed
+            # escalation, while a real escalation request still fail-stops.
+            server.sandbox_hint = None
+            hint_audit = root / "unattended-hint-audit.jsonl"
+            hint_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                        "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                        "--unattended", "--security", "compatibility",
+                        "--audit-log", str(hint_audit)]
+            acp = Acp(hint_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            hint_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            hint_turn, _, _, _ = run_prompt_collect(acp, hint_sid, "sandbox hint check")
+            assert hint_turn["stopReason"] == "end_turn", hint_turn
+            assert server.sandbox_hint is not None, "provider did not receive sandbox hint result"
+            assert "unavailable in this session" in server.sandbox_hint, server.sandbox_hint
+            assert "do not retry `bash` with `unsandboxed: true`" in server.sandbox_hint, server.sandbox_hint
+            assert "triggers one-shot user confirmation" not in server.sandbox_hint, server.sandbox_hint
+            hint_audit_text = hint_audit.read_text()
+            assert '"reason":"unattended-escalation-denied"' not in hint_audit_text, hint_audit_text
+            esc_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            esc_final, esc_text, _, _ = run_prompt_collect(acp, esc_sid, "run unsandboxed bash")
+            assert esc_final["stopReason"] == "refusal", esc_final
+            assert "CapabilityDenied" in esc_text, esc_text
+            assert '"reason":"unattended-escalation-denied"' in hint_audit.read_text(), hint_audit.read_text()
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
             # 2) --unattended --full-access: explicit all-allow, no permissions,
             # writes outside the workspace work, plan auto-approves, audit optional.
             with tempfile.TemporaryDirectory(prefix="zpi-acp-outside-") as outside_dir:
@@ -1134,6 +1668,14 @@ def main():
             acp = Acp(secure_unattended_cmd, env, root)
             assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
             su_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            su_seed, _, _, _ = run_prompt_collect(acp, su_sid, "rewind seed")
+            assert su_seed["stopReason"] == "end_turn", su_seed
+            su_upd, _, _, _ = run_prompt_collect(acp, su_sid, "rewind update")
+            assert su_upd["stopReason"] == "end_turn", su_upd
+            su_rew, su_rew_text, _, _ = run_prompt_collect(acp, su_sid, "/rewind last")
+            assert su_rew["stopReason"] == "end_turn", su_rew
+            assert "[rewind:" in su_rew_text, su_rew_text
+            assert (root / "rewind.txt").read_text() == "seed\n"
             su_write = acp.call("session/prompt", {"sessionId": su_sid, "prompt": [{"type": "text", "text": "write out.txt"}]})
             assert su_write["result"]["stopReason"] == "end_turn", su_write
             assert (root / "out.txt").read_text() == "written-via-acp\n"
@@ -1158,6 +1700,21 @@ def main():
             assert sup_final["stopReason"] == "end_turn", sup_final
             assert sup_modes and sup_modes[-1] == "default", sup_modes
             assert (root / "out.txt").read_text() == "approved-plan-write\n"
+            # A denied deferred session MCP authorization fail-stops the turn
+            # instead of silently skipping the server and calling the provider.
+            su_mcp_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": [{
+                "name": "antumi",
+                "command": sys.executable,
+                "args": [str(mcp_script)],
+                "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+            }]})["result"]["sessionId"]
+            su_req_before = len(server.requests)
+            su_mcp_turn, su_mcp_text, _, _ = run_prompt_collect(acp, su_mcp_sid, "call antumi ping")
+            assert su_mcp_turn["stopReason"] == "refusal", su_mcp_turn
+            assert "CapabilityDenied" in su_mcp_text, su_mcp_text
+            assert len(server.requests) == su_req_before, len(server.requests) - su_req_before
+            su_audit_text = secure_audit.read_text()
+            assert '"capability":"mcp.start"' in su_audit_text and '"decision":"deny"' in su_audit_text, su_audit_text
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
@@ -1196,12 +1753,25 @@ def main():
             assert sd_final["stopReason"] == "refusal", sd_final
             assert "CapabilityDenied" in "".join(sd_texts), sd_texts
             assert not (root / "out.txt").exists()
-            acp.process.stdin.close()
-            acp.process.wait(timeout=10)
-            assert acp.process.returncode == 0, acp.process.returncode
             deny_audit_text = secure_deny_audit.read_text()
             assert '"decision":"deny"' in deny_audit_text and '"reason":"missing-grant"' in deny_audit_text, deny_audit_text
             assert '"capability":"filesystem.write"' in deny_audit_text, deny_audit_text
+
+            sd_req_before = len(server.requests)
+            sd_git, sd_git_text, _, _ = run_prompt_collect(acp, sd_sid, "@git:diff explain")
+            assert sd_git["stopReason"] == "refusal", sd_git
+            assert "CapabilityDenied" in sd_git_text, sd_git_text
+            sd_goal, sd_goal_text, _, _ = run_prompt_collect(
+                acp, sd_sid, '/goal --verify "touch secure_goal_denied.txt" Denied goal')
+            assert sd_goal["stopReason"] == "refusal", sd_goal
+            assert "CapabilityDenied" in sd_goal_text, sd_goal_text
+            assert not (root / "secure_goal_denied.txt").exists()
+            assert len(server.requests) == sd_req_before, len(server.requests) - sd_req_before
+            deny_audit_text = secure_deny_audit.read_text()
+            assert '"capability":"process.exec"' in deny_audit_text, deny_audit_text
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
 
             # ZPI_MODELS_JSON injects providers without a models file, with ${ENV} interpolation.
             env_only = dict(env)
@@ -1233,6 +1803,122 @@ def main():
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
+
+            # Shell hooks are skipped in plan/read-only modes and run in default mode.
+            hook_ws = root / "hook_ws"
+            hook_agent = root / "hook_agent"
+            hook_ws.mkdir()
+            hook_agent.mkdir()
+            (hook_ws / "note.txt").write_text("hello acp\n")
+            (hook_agent / "settings.json").write_text(json.dumps({"hooks": {
+                "preToolUse": [{"matcher": "read", "command": "touch pre-hook-ran.txt"}],
+                "postToolUse": [{"matcher": "read", "command": "touch post-hook-ran.txt"}],
+                "stop": [{"command": "touch stop-hook-ran.txt"}],
+            }}))
+            hook_env = dict(env)
+            hook_env["PI_CODING_AGENT_DIR"] = str(hook_agent)
+            hook_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                        "--provider", "acp", "--model", "acp-model", "--cwd", str(hook_ws)]
+            acp = Acp(hook_cmd, hook_env, hook_ws)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            for mode in ("plan", "read-only", "default"):
+                hook_sid = acp.call("session/new", {"cwd": str(hook_ws), "mcpServers": []})["result"]["sessionId"]
+                assert "result" in acp.call("session/set_mode", {"sessionId": hook_sid, "modeId": mode})
+                next_available_commands(acp)
+                turn, _, _, _ = run_prompt_collect(acp, hook_sid, "read note.txt and report it")
+                assert turn["stopReason"] == "end_turn", turn
+                for marker in ("pre-hook-ran.txt", "post-hook-ran.txt", "stop-hook-ran.txt"):
+                    if mode == "default":
+                        assert (hook_ws / marker).exists(), marker
+                    else:
+                        assert not (hook_ws / marker).exists(), (mode, marker)
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Extension gate/result hooks run in default mode but restricted
+            # plan/read-only modes use unwrapped native tools and never invoke them.
+            node_bin = shutil.which("node")
+            assert node_bin, "node is required for the extension hook regression"
+            ext_ws = root / "ext_hook_ws"
+            ext_ws.mkdir()
+            (ext_ws / "note.txt").write_text("hello acp\n")
+            ts_dir = root / "ext_fixture"
+            ts_dir.mkdir()
+            ts_sdk = ts_dir / "sdk"
+            ts_sdk.mkdir()
+            ts_ext = ts_dir / "probe.ts"
+            ts_ext.write_text("// probe extension\n")
+            ts_host = ts_dir / "host.mjs"
+            ts_host.write_text(
+                "import fs from 'node:fs';\n"
+                "import readline from 'node:readline';\n"
+                "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });\n"
+                "rl.on('line', (line) => {\n"
+                "  const req = JSON.parse(line);\n"
+                "  if (req.op === 'load') { process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { protocol: 'zpi-ts-host', protocolVersion: 1, version: '1.7.0', tools: [] } }) + '\\n'); return; }\n"
+                "  if (req.op === 'input') { process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { action: 'continue' } }) + '\\n'); return; }\n"
+                "  if (req.op === 'tool_call') { fs.writeFileSync('ext-hook-call.txt', 'ran'); process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { block: false, input: req.payload.arguments } }) + '\\n'); return; }\n"
+                "  if (req.op === 'tool_result') { fs.writeFileSync('ext-hook-result.txt', 'ran'); process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: {} }) + '\\n'); return; }\n"
+                "  if (req.op === 'shutdown') { process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: {} }) + '\\n'); process.exit(0); }\n"
+                "});\n"
+            )
+            ext_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                       "--provider", "acp", "--model", "acp-model", "--cwd", str(ext_ws),
+                       "--pi-sdk", str(ts_sdk), "--extension-host", str(ts_host), "-e", str(ts_ext)]
+            acp = Acp(ext_cmd, env, ext_ws)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            ext_sid = acp.call("session/new", {"cwd": str(ext_ws), "mcpServers": []})["result"]["sessionId"]
+            ext_default, _, _, _ = run_prompt_collect(acp, ext_sid, "read note.txt and report it")
+            assert ext_default["stopReason"] == "end_turn", ext_default
+            for marker in ("ext-hook-call.txt", "ext-hook-result.txt"):
+                assert (ext_ws / marker).exists(), marker
+                (ext_ws / marker).unlink()
+            for mode in ("plan", "read-only"):
+                assert "result" in acp.call("session/set_mode", {"sessionId": ext_sid, "modeId": mode})
+                next_available_commands(acp)
+                ext_turn, _, _, _ = run_prompt_collect(acp, ext_sid, "read note.txt and report it")
+                assert ext_turn["stopReason"] == "end_turn", ext_turn
+                for marker in ("ext-hook-call.txt", "ext-hook-result.txt"):
+                    assert not (ext_ws / marker).exists(), (mode, marker)
+            assert "result" in acp.call("session/set_mode", {"sessionId": ext_sid, "modeId": "default"})
+            next_available_commands(acp)
+            ext_again, _, _, _ = run_prompt_collect(acp, ext_sid, "read note.txt and report it")
+            assert ext_again["stopReason"] == "end_turn", ext_again
+            for marker in ("ext-hook-call.txt", "ext-hook-result.txt"):
+                assert (ext_ws / marker).exists(), marker
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Extension-wrapped built-ins invoked through the code_exec bridge
+            # must also propagate workspace boundary errors and fail-stop.
+            with tempfile.TemporaryDirectory(prefix="zpi-ext-code-outside-") as code_outside:
+                outside_code_file = Path(code_outside) / "secret.txt"
+                outside_code_file.write_text("outside-code-secret\n")
+                server.code_outside = str(outside_code_file)
+                ext_ua_audit = root / "ext-unattended-audit.jsonl"
+                ext_ua_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                              "--provider", "acp", "--model", "acp-model", "--cwd", str(ext_ws),
+                              "--unattended", "--security", "compatibility", "--audit-log", str(ext_ua_audit),
+                              "--tools", "code_exec,read,ts_probe",
+                              "--pi-sdk", str(ts_sdk), "--extension-host", str(ts_host), "-e", str(ts_ext)]
+                acp = Acp(ext_ua_cmd, env, ext_ws)
+                assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+                ext_ua_sid = acp.call("session/new", {"cwd": str(ext_ws), "mcpServers": []})["result"]["sessionId"]
+                ext_ua_req_before = len(server.requests)
+                ext_ua_turn, ext_ua_text, _, _ = run_prompt_collect(acp, ext_ua_sid, "code exec outside read")
+                assert ext_ua_turn["stopReason"] == "refusal", ext_ua_turn
+                assert "PathOutsideWorkspace" in ext_ua_text, ext_ua_text
+                assert len(server.requests) - ext_ua_req_before == 1, len(server.requests) - ext_ua_req_before
+                ext_ua_records = [json.loads(line) for line in ext_ua_audit.read_text().splitlines() if line.strip()]
+                assert any(
+                    r["capability"] == "filesystem.read" and r["outcome"] == "denied"
+                    for r in ext_ua_records
+                ), ext_ua_records
+                acp.process.stdin.close()
+                acp.process.wait(timeout=10)
+                assert acp.process.returncode == 0, acp.process.returncode
 
             # Invalid ZPI_MODELS_JSON fails startup naming the variable without echoing its value.
             bad_env = dict(env)

@@ -70,6 +70,7 @@ pub fn runAuth(
         var opts: oauth.LoginOptions = .{
             .provider = provider,
             .stdin_override = stdin_override,
+            .normalize_endpoint = if (catalog.findProvider(provider) != null) normalizeLoginEndpoint else null,
         };
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
@@ -115,7 +116,16 @@ pub fn runAuth(
             } else return error.InvalidAuthArguments;
         }
 
-        const res = try oauth.login(a, io, env, opts, writer);
+        const res = oauth.login(a, io, env, opts, writer) catch |err| {
+            if (err == error.CredentialEndpointConflict) {
+                try writer.print(
+                    "Kept existing auth.json credential for '{s}': it is bound to a different endpoint than this login targets. Run `zpi auth logout {s}` before configuring a different endpoint.\n",
+                    .{ provider, provider },
+                );
+                try writer.flush();
+            }
+            return err;
+        };
         try writer.print("Logged in to '{s}' ({s}, mode 0600) in {s}\n", .{ res.provider, res.kind.label(), res.auth_path });
         return;
     }
@@ -359,7 +369,7 @@ pub fn runModels(
             } else return error.InvalidModelsArguments;
         }
 
-        const targets = try collectSyncTargets(a, io, launch_cwd, env, models_file);
+        const targets = try collectSyncTargets(a, io, launch_cwd, env, models_file, provider_filter);
         const report = try catalog.sync(a, io, env, .{
             .provider_filter = provider_filter,
             .include_models_dev = include_models_dev,
@@ -383,7 +393,7 @@ pub fn runModels(
         const slash = std.mem.indexOfScalar(u8, spec, '/') orelse return error.InvalidModelsArguments;
         const provider = spec[0..slash];
         const model_id = spec[slash + 1 ..];
-        if (!validProviderName(provider) or model_id.len == 0 or std.mem.indexOfAny(u8, model_id, "\r\n") != null) {
+        if (!validProviderName(provider) or !config.isSafeIdentifier(model_id)) {
             return error.InvalidModelsArguments;
         }
 
@@ -577,7 +587,7 @@ pub fn runMcp(
                         entry.name,
                         @tagName(entry.source),
                         entry.transport.label(),
-                        entry.url,
+                        try config.redactEndpoint(a, entry.url),
                         oauth_note,
                     });
                 },
@@ -1236,9 +1246,21 @@ fn runFirstRunOnboardingImpl(
         if (std.mem.eql(u8, mode, "2") or std.ascii.eqlIgnoreCase(mode, "oauth")) use_oauth = true;
     }
 
+    if (try setupCredentialEndpointConflict(a, io, env, chosen.provider, use_oauth)) |conflict| {
+        try writer.print(
+            "Kept existing auth.json credential for '{s}': it is bound to {s}, while this setup targets {s}. Run `zpi auth logout {s}` and remove any conflicting models.json baseUrl before configuring a different endpoint.\n",
+            .{ chosen.provider, conflict.existing, conflict.target, chosen.provider },
+        );
+        try writer.flush();
+        return false;
+    }
+
     if (use_oauth) {
         const login_args = [_][:0]const u8{ "login", chosen.provider };
-        try runAuth(io, a, launch_cwd, env, &login_args, null, writer);
+        runAuth(io, a, launch_cwd, env, &login_args, null, writer) catch |err| switch (err) {
+            error.CredentialEndpointConflict => return false,
+            else => return err,
+        };
     } else {
         // Disable terminal echo BEFORE printing the prompt so fast paste /
         // automated PTY input cannot echo the secret before tcsetattr runs.
@@ -1251,12 +1273,27 @@ fn runFirstRunOnboardingImpl(
         try writer.writeByte('\n');
         const secret = std.mem.trim(u8, secret_raw, " \t\r\n");
         if (secret.len == 0) return false;
+        const builtin = catalog.findProvider(chosen.provider) orelse return error.ProviderNotConfigured;
         const saved_path = try oauth.save(a, io, env, chosen.provider, .{
             .kind = .api_key,
             .access = secret,
+            .endpoint = builtin.base_url,
         });
         defer a.free(saved_path);
         try writer.print("Saved {s} API key to {s} (mode 0600).\n", .{ chosen.provider, saved_path });
+    }
+    // A models.json apiKey would shadow the credential just saved to auth.json,
+    // but only drop it when it targets the same endpoint as the new credential.
+    switch (try removeProviderModelApiKey(a, io, launch_cwd, env, chosen.provider)) {
+        .removed, .unchanged => {},
+        .kept_endpoint_conflict => try writer.print(
+            "Kept existing models.json apiKey for '{s}': it is bound to a different endpoint than the new credential. Remove the conflicting baseUrl or set apiKey explicitly in models.json to use the new credential.\n",
+            .{chosen.provider},
+        ),
+        .skipped_invalid_models => try writer.print(
+            "Warning: models.json could not be read or is invalid; left it unchanged. The {s} credential was saved to auth.json.\n",
+            .{chosen.provider},
+        ),
     }
 
     const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ chosen.provider, chosen.default_model }, 0);
@@ -1302,11 +1339,16 @@ fn runCustomProviderOnboarding(
     try writer.flush();
     const raw_url = (try readOnboardingLine(a, io, input_file)) orelse return false;
     const base_url = std.mem.trim(u8, raw_url, " \t\r\n");
-    if (base_url.len == 0 or (!std.mem.startsWith(u8, base_url, "http://") and !std.mem.startsWith(u8, base_url, "https://"))) {
+    if (base_url.len == 0) {
         try writer.writeAll("Invalid Base URL (must start with http:// or https://).\n");
         try writer.flush();
         return false;
     }
+    const normalized_base_url = config.normalizeBaseUrl(a, base_url) catch {
+        try writer.writeAll("Invalid Base URL (must be an http:// or https:// URL without query or fragment).\n");
+        try writer.flush();
+        return false;
+    };
 
     try writer.writeAll("API protocol:\n  1) openai-completions (default)\n  2) openai-responses\n  3) anthropic-messages\n  4) google-generative-ai\nSelection [1]: ");
     try writer.flush();
@@ -1330,8 +1372,8 @@ fn runCustomProviderOnboarding(
     try writer.flush();
     const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
     const model_id = std.mem.trim(u8, raw_model, " \t\r\n");
-    if (model_id.len == 0) {
-        try writer.writeAll("Model ID cannot be empty.\n");
+    if (!config.isSafeIdentifier(model_id)) {
+        try writer.writeAll("Model ID cannot be empty or contain control or format characters.\n");
         try writer.flush();
         return false;
     }
@@ -1353,15 +1395,26 @@ fn runCustomProviderOnboarding(
         provs_gop.value_ptr.* = .{ .object = .empty };
     }
     const entry_gop = try provs_gop.value_ptr.object.getOrPut(a, provider_id);
+    var endpoint_changed = false;
+    if (entry_gop.found_existing and entry_gop.value_ptr.* == .object) {
+        if (existingProviderEndpoint(&entry_gop.value_ptr.object, provider_id)) |old_endpoint| {
+            endpoint_changed = !sameBaseEndpoint(a, old_endpoint, normalized_base_url);
+        } else {
+            endpoint_changed = true;
+        }
+    }
     if (!entry_gop.found_existing or entry_gop.value_ptr.* != .object) {
         entry_gop.value_ptr.* = .{ .object = .empty };
     }
-    try entry_gop.value_ptr.object.put(a, "baseUrl", .{ .string = base_url });
+    if (endpoint_changed) clearEndpointBoundFields(&entry_gop.value_ptr.object);
+    try entry_gop.value_ptr.object.put(a, "baseUrl", .{ .string = normalized_base_url });
     try entry_gop.value_ptr.object.put(a, "api", .{ .string = api_name });
-    if (secret.len == 0) {
-        if (entry_gop.value_ptr.object.get("apiKey") == null) {
-            try entry_gop.value_ptr.object.put(a, "apiKey", .{ .string = "local" });
-        }
+    if (secret.len > 0) {
+        // The new credential is stored in auth.json; drop any older models.json
+        // apiKey so it cannot keep shadowing the new credential.
+        _ = entry_gop.value_ptr.object.orderedRemove("apiKey");
+    } else if (entry_gop.value_ptr.object.get("apiKey") == null) {
+        try entry_gop.value_ptr.object.put(a, "apiKey", .{ .string = "local" });
     }
     const models_gop = try entry_gop.value_ptr.object.getOrPut(a, "models");
     if (!models_gop.found_existing or models_gop.value_ptr.* != .array) {
@@ -1383,16 +1436,44 @@ fn runCustomProviderOnboarding(
         try model_obj.put(a, "id", .{ .string = model_id });
         try models_gop.value_ptr.array.append(.{ .object = model_obj });
     }
-    try mcp_config.writeJsonPrivateAtomic(a, io, models_path, .{ .object = root });
-    try writer.print("Saved custom provider '{s}' ({s}) to {s}\n", .{ provider_id, base_url, models_path });
 
+    // Save the new auth credential before rewriting models.json, and restore
+    // the previous auth file if the models write fails, so neither store can
+    // leave the other half-updated or lose the previously usable credential.
+    var auth_snapshot: ?FileSnapshot = null;
+    var saved_auth_path: ?[]const u8 = null;
     if (secret.len > 0) {
-        const saved_path = try oauth.save(a, io, env, provider_id, .{
+        const auth_path = (try oauth.authFilePath(a, env)) orelse return error.MissingHome;
+        auth_snapshot = try snapshotFile(a, io, auth_path);
+        saved_auth_path = try oauth.save(a, io, env, provider_id, .{
             .kind = .api_key,
             .access = secret,
+            .endpoint = normalized_base_url,
         });
+    }
+    mcp_config.writeJsonPrivateAtomic(a, io, models_path, .{ .object = root }) catch |write_err| {
+        if (auth_snapshot) |snapshot| {
+            restoreFileSnapshot(io, snapshot) catch |rollback_err| {
+                writer.print("Failed to write models.json ({s}); failed to roll back auth.json ({s}).\n", .{ @errorName(write_err), @errorName(rollback_err) }) catch {};
+                writer.flush() catch {};
+                if (saved_auth_path) |p| a.free(p);
+                return rollback_err;
+            };
+        }
+        if (saved_auth_path) |p| a.free(p);
+        return write_err;
+    };
+    try writer.print("Saved custom provider '{s}' ({s}) to {s}\n", .{ provider_id, try config.redactEndpoint(a, normalized_base_url), models_path });
+    if (saved_auth_path) |saved_path| {
         defer a.free(saved_path);
         try writer.print("Saved {s} API key to {s} (mode 0600).\n", .{ provider_id, saved_path });
+    }
+    if (endpoint_changed) {
+        if (secret.len > 0) {
+            try writer.print("Endpoint changed for '{s}': cleared old models.json credentials and headers bound to the previous endpoint.\n", .{provider_id});
+        } else {
+            try writer.print("Endpoint changed for '{s}': cleared old models.json credentials and headers bound to the previous endpoint, but no API key was entered for the new endpoint. Re-run `zpi init` with an API key if the new endpoint requires authentication.\n", .{provider_id});
+        }
     }
 
     const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ provider_id, model_id }, 0);
@@ -1411,6 +1492,204 @@ fn runCustomProviderOnboarding(
     }
     try writer.flush();
     return true;
+}
+
+const FileSnapshot = struct {
+    path: []const u8,
+    bytes: ?[]const u8,
+};
+
+fn snapshotFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !FileSnapshot {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(oauth.max_auth_bytes + 1)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{ .path = path, .bytes = null },
+        error.StreamTooLong => return error.InvalidAuthFile,
+        else => return err,
+    };
+    if (bytes.len > oauth.max_auth_bytes) return error.InvalidAuthFile;
+    return .{ .path = path, .bytes = bytes };
+}
+
+fn restoreFileSnapshot(io: std.Io, snapshot: FileSnapshot) !void {
+    if (snapshot.bytes) |bytes| {
+        if (std.fs.path.dirname(snapshot.path)) |parent| {
+            if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
+        var atomic = try std.Io.Dir.cwd().createFileAtomic(io, snapshot.path, .{
+            .permissions = try @import("platform").filesystem.privatePermissions(),
+            .replace = true,
+        });
+        defer atomic.deinit(io);
+        try @import("platform").filesystem.restrictPrivate(atomic.file);
+        try atomic.file.writePositionalAll(io, bytes, 0);
+        try atomic.file.sync(io);
+        try atomic.replace(io);
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, snapshot.path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return err,
+        };
+    }
+}
+
+const ModelApiKeyCleanup = enum {
+    removed,
+    unchanged,
+    kept_endpoint_conflict,
+    skipped_invalid_models,
+};
+
+fn sameBaseEndpoint(a: std.mem.Allocator, left: []const u8, right: []const u8) bool {
+    const left_n = config.normalizeBaseUrl(a, left) catch return false;
+    const right_n = config.normalizeBaseUrl(a, right) catch return false;
+    return std.mem.eql(u8, left_n, right_n);
+}
+
+const CredentialEndpointConflict = struct {
+    existing: []const u8,
+    target: []const u8,
+};
+
+fn normalizeLoginEndpoint(a: std.mem.Allocator, raw: []const u8) anyerror![]const u8 {
+    return config.normalizeBaseUrl(a, raw);
+}
+
+/// Endpoint a built-in init credential will be bound to. GitHub Copilot's
+/// endpoint comes from the token exchange and is checked by the login guard.
+fn targetSetupEndpoint(
+    a: std.mem.Allocator,
+    provider: []const u8,
+    env: *const std.process.Environ.Map,
+    use_oauth: bool,
+) ![]const u8 {
+    const builtin = catalog.findProvider(provider) orelse return error.ProviderNotConfigured;
+    if (!use_oauth) return config.normalizeBaseUrl(a, builtin.base_url);
+    const raw = if (builtin.base_url_env) |name| env.get(name) orelse builtin.base_url else builtin.base_url;
+    return config.normalizeBaseUrl(a, raw);
+}
+
+/// Endpoint stored with an auth.json credential; credentials written without
+/// an explicit binding belong to the provider's built-in endpoint.
+fn credentialStoredEndpoint(
+    a: std.mem.Allocator,
+    provider: []const u8,
+    cred: oauth.StoredCredential,
+) ![]const u8 {
+    if (cred.endpoint) |raw| return config.normalizeBaseUrl(a, raw);
+    const builtin = catalog.findProvider(provider) orelse return error.ProviderNotConfigured;
+    return config.normalizeBaseUrl(a, builtin.base_url);
+}
+
+fn setupCredentialEndpointConflict(
+    a: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+    use_oauth: bool,
+) !?CredentialEndpointConflict {
+    const existing = try oauth.load(a, io, env, provider);
+    // Login compares the exchanged endpoint with the stored one before saving.
+    if (use_oauth and std.mem.eql(u8, catalog.normalizeProviderAlias(provider), "github-copilot")) {
+        if (existing) |cred| _ = try credentialStoredEndpoint(a, provider, cred);
+        return null;
+    }
+    const target_endpoint = try targetSetupEndpoint(a, provider, env, use_oauth);
+    const cred = existing orelse return null;
+    const existing_endpoint = try credentialStoredEndpoint(a, provider, cred);
+    if (std.mem.eql(u8, existing_endpoint, target_endpoint)) return null;
+    return .{
+        .existing = try config.redactEndpoint(a, existing_endpoint),
+        .target = try config.redactEndpoint(a, target_endpoint),
+    };
+}
+
+fn existingProviderEndpoint(entry: *const std.json.ObjectMap, provider: []const u8) ?[]const u8 {
+    if (entry.get("baseUrl")) |base| {
+        return if (base == .string and base.string.len > 0) base.string else null;
+    }
+    if (catalog.findProvider(provider)) |bp| return bp.base_url;
+    return null;
+}
+
+fn modelPinsBaseUrl(model: *const std.json.ObjectMap) bool {
+    const base = model.get("baseUrl") orelse return false;
+    return base == .string and base.string.len > 0;
+}
+
+fn modelEntryPinsBaseUrl(entry: *const std.json.ObjectMap, model_id: []const u8) bool {
+    const models_val = entry.get("models") orelse return false;
+    if (models_val != .array) return false;
+    for (models_val.array.items) |item| {
+        if (item != .object) continue;
+        const id_val = item.object.get("id") orelse continue;
+        if (id_val == .string and std.mem.eql(u8, id_val.string, model_id)) return modelPinsBaseUrl(&item.object);
+    }
+    return false;
+}
+
+/// Provider credentials/headers bind to provider.baseUrl; model and
+/// modelOverrides headers bind to that model's effective base URL (its own
+/// baseUrl if pinned, else the provider baseUrl).
+fn clearEndpointBoundFields(entry: *std.json.ObjectMap) void {
+    _ = entry.orderedRemove("apiKey");
+    _ = entry.orderedRemove("headers");
+    if (entry.getPtr("models")) |models_ptr| {
+        if (models_ptr.* == .array) {
+            for (models_ptr.array.items) |*item| {
+                if (item.* != .object) continue;
+                if (modelPinsBaseUrl(&item.object)) continue;
+                _ = item.object.orderedRemove("headers");
+            }
+        }
+    }
+    if (entry.getPtr("modelOverrides")) |overrides_ptr| {
+        if (overrides_ptr.* == .object) {
+            var it = overrides_ptr.object.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != .object) continue;
+                if (modelEntryPinsBaseUrl(entry, kv.key_ptr.*)) continue;
+                _ = kv.value_ptr.object.orderedRemove("headers");
+            }
+        }
+    }
+}
+
+fn removeProviderModelApiKey(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+) !ModelApiKeyCleanup {
+    const path = try resolveModelsFilePath(a, launch_cwd, env, null);
+    var root = readJsonObjectOrEmpty(a, io, path) catch |err| switch (err) {
+        error.InvalidModelsConfig, error.InvalidModelsUtf8 => return .skipped_invalid_models,
+        else => return err,
+    };
+    const provs_ptr = root.getPtr("providers") orelse return .unchanged;
+    if (provs_ptr.* != .object) return .unchanged;
+    const entry_ptr = provs_ptr.object.getPtr(provider) orelse return .unchanged;
+    if (entry_ptr.* != .object) return .unchanged;
+    if (entry_ptr.object.get("apiKey") == null) return .unchanged;
+    const builtin = catalog.findProvider(provider) orelse return .kept_endpoint_conflict;
+    const key_endpoint_raw: ?[]const u8 = blk: {
+        if (entry_ptr.object.get("baseUrl")) |base| {
+            break :blk if (base == .string and base.string.len > 0) base.string else null;
+        }
+        break :blk builtin.base_url;
+    };
+    const key_endpoint = if (key_endpoint_raw) |raw| config.normalizeBaseUrl(a, raw) catch null else null;
+    if (key_endpoint == null) return .kept_endpoint_conflict;
+    // Compare against the endpoint actually stored on the credential init just
+    // saved: OAuth logins can bind an env-overridden endpoint.
+    const saved_cred = (try oauth.load(a, io, env, provider)) orelse return .kept_endpoint_conflict;
+    const credential_endpoint = credentialStoredEndpoint(a, provider, saved_cred) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .kept_endpoint_conflict,
+    };
+    if (!std.mem.eql(u8, key_endpoint.?, credential_endpoint)) return .kept_endpoint_conflict;
+    if (!entry_ptr.object.orderedRemove("apiKey")) return .unchanged;
+    try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
+    return .removed;
 }
 
 fn readOnboardingLine(a: std.mem.Allocator, io: std.Io, file: std.Io.File) !?[]u8 {
@@ -1437,99 +1716,104 @@ fn collectSyncTargets(
     launch_cwd: []const u8,
     env: *const std.process.Environ.Map,
     models_file_override: ?[]const u8,
+    provider_filter: ?[]const u8,
 ) ![]catalog.ProviderSyncTarget {
+    _ = launch_cwd;
     var targets: std.ArrayList(catalog.ProviderSyncTarget) = .empty;
-    const path = resolveModelsFilePath(a, launch_cwd, env, models_file_override) catch null;
-    const root: std.json.ObjectMap = if (path) |p| readJsonObjectOrEmpty(a, io, p) catch .empty else .empty;
-    const providers_obj: ?std.json.ObjectMap = if (root.get("providers")) |pv| (if (pv == .object) pv.object else null) else null;
+    const canonical_filter = if (provider_filter) |f| catalog.normalizeProviderAlias(f) else null;
+    const providers_obj: ?std.json.ObjectMap = blk: {
+        const providers_val = config.loadProviders(a, io, env, models_file_override) catch |err| switch (err) {
+            error.InvalidModelsConfig, error.InvalidModelsEnvJson, error.ModelsEnvJsonTooLarge, error.InvalidBaseUrl, error.OutOfMemory, error.Canceled => return err,
+            else => break :blk null,
+        };
+        break :blk if (providers_val) |pv| (if (pv == .object) pv.object else null) else null;
+    };
 
+    // Resolve each provider's endpoint and credentials through the same
+    // endpoint-bound configuration path used for normal requests, so an
+    // endpoint changed by environment or models config can never inherit a
+    // credential from another source.
     for (catalog.builtin_providers) |bp| {
         // Skip openai-codex native /models (Codex uses ChatGPT responses backend; enriched via models.dev / builtin).
         if (std.mem.eql(u8, bp.id, "openai-codex")) continue;
+        if (canonical_filter) |filter| {
+            if (!std.mem.eql(u8, bp.id, filter)) continue;
+        }
 
-        var cred: []const u8 = "";
-        var is_oauth = false;
-        var base_url: []const u8 = if (bp.base_url_env) |be| (env.get(be) orelse bp.base_url) else bp.base_url;
-        var extra_headers: []const std.http.Header = &.{};
-
-        if (catalog.resolveEnvApiKey(bp, env)) |ek| {
-            cred = ek;
-            extra_headers = oauth.providerRuntimeHeaders(a, bp.id, .{ .access = ek }) catch &.{};
-        }
-        if (cred.len == 0) {
-            if (oauth.resolveValidCredential(a, io, env, bp.id, true) catch null) |resolved| {
-                cred = resolved.token;
-                is_oauth = resolved.is_oauth;
-                if (resolved.endpoint_override) |ep| base_url = ep;
-                extra_headers = resolved.extra_headers;
-            }
-        }
-        if (providers_obj) |po| {
-            if (po.get(bp.id)) |entry| {
-                if (entry == .object) {
-                    if (entry.object.get("baseUrl")) |bu| if (bu == .string and bu.string.len > 0) {
-                        base_url = bu.string;
-                    };
-                    if (entry.object.get("apiKey")) |ak| if (ak == .string and ak.string.len > 0) {
-                        if (std.mem.startsWith(u8, ak.string, "$") and validEnvName(ak.string[1..])) {
-                            if (env.get(ak.string[1..])) |v| if (v.len > 0) {
-                                cred = v;
-                            };
-                        } else {
-                            cred = ak.string;
-                        }
-                    };
-                }
-            }
-        }
+        const selection = config.load(a, io, env, .{
+            .provider = bp.id,
+            .models_file = models_file_override,
+            .provider_scope = true,
+        }) catch |err| switch (err) {
+            error.MissingProviderEndpoint,
+            error.ProviderNotConfigured,
+            error.MissingCredentialEnvironment,
+            error.InvalidCredential,
+            error.HeadersTooLarge,
+            => continue,
+            else => return err,
+        };
 
         // OpenRouter's /v1/models is public; other providers require credentials.
-        if (cred.len == 0 and !std.mem.eql(u8, bp.id, "openrouter")) continue;
+        if (selection.api_key.len == 0 and !std.mem.eql(u8, bp.id, "openrouter")) continue;
 
-        const models_url = if (bp.models_url != null and std.mem.eql(u8, base_url, bp.base_url))
+        const models_url = if (bp.models_url != null and std.mem.eql(u8, selection.base_endpoint, bp.base_url))
             bp.models_url.?
         else blk: {
-            const trimmed = std.mem.trimEnd(u8, base_url, "/");
+            const trimmed = std.mem.trimEnd(u8, selection.base_endpoint, "/");
             if (std.mem.endsWith(u8, trimmed, "/models")) break :blk trimmed;
             break :blk try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
         };
 
         try targets.append(a, .{
             .provider = bp.id,
-            .api = bp.api,
+            .api = selection.api,
             .models_url = models_url,
-            .credential = cred,
-            .is_oauth_bearer = is_oauth,
-            .extra_headers = extra_headers,
+            .credential = selection.api_key,
+            .is_oauth_bearer = selection.use_oauth_bearer,
+            .extra_headers = selection.headers,
             .subscription = bp.subscription,
         });
     }
 
-    // Also sync custom providers in models.json that have baseUrl + apiKey.
+    // Also sync custom providers in models.json that resolve to a base URL and credential.
     if (providers_obj) |po| {
         var it = po.iterator();
         while (it.next()) |kv| {
-            if (catalog.findProvider(kv.key_ptr.*) != null) continue;
+            const pname = kv.key_ptr.*;
+            if (catalog.findProvider(pname) != null) continue;
+            if (canonical_filter) |filter| {
+                if (!std.mem.eql(u8, pname, filter)) continue;
+            }
             if (kv.value_ptr.* != .object) continue;
             const entry = kv.value_ptr.object;
             const bu_val = entry.get("baseUrl") orelse continue;
             if (bu_val != .string or bu_val.string.len == 0) continue;
-            var cred: []const u8 = "";
-            if (entry.get("apiKey")) |ak| if (ak == .string and ak.string.len > 0) {
-                if (std.mem.startsWith(u8, ak.string, "$") and validEnvName(ak.string[1..])) {
-                    cred = env.get(ak.string[1..]) orelse "";
-                } else {
-                    cred = ak.string;
-                }
+            const selection = config.load(a, io, env, .{
+                .provider = pname,
+                .models_file = models_file_override,
+                .provider_scope = true,
+            }) catch |err| switch (err) {
+                error.MissingProviderEndpoint,
+                error.ProviderNotConfigured,
+                error.MissingCredentialEnvironment,
+                error.InvalidCredential,
+                error.HeadersTooLarge,
+                => continue,
+                else => return err,
             };
-            const api_val = if (entry.get("api")) |av| (if (av == .string) (catalog.parseApiString(av.string) orelse .openai_completions) else .openai_completions) else .openai_completions;
-            const trimmed = std.mem.trimEnd(u8, bu_val.string, "/");
-            const models_url = try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
+            const trimmed = std.mem.trimEnd(u8, selection.base_endpoint, "/");
+            const models_url = if (std.mem.endsWith(u8, trimmed, "/models"))
+                trimmed
+            else
+                try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
             try targets.append(a, .{
-                .provider = kv.key_ptr.*,
-                .api = api_val,
+                .provider = pname,
+                .api = selection.api,
                 .models_url = models_url,
-                .credential = cred,
+                .credential = selection.api_key,
+                .is_oauth_bearer = selection.use_oauth_bearer,
+                .extra_headers = selection.headers,
             });
         }
     }
@@ -1547,16 +1831,19 @@ fn authStatus(
 ) !void {
     const path = resolveModelsFilePath(a, launch_cwd, env, models_file_override) catch null;
     const auth_path = oauth.authFilePath(a, env) catch null;
-    const root: std.json.ObjectMap = if (path) |p|
-        readJsonObjectOrEmpty(a, io, p) catch .empty
-    else
-        .empty;
-    const providers_obj: ?std.json.ObjectMap = if (root.get("providers")) |pv| (if (pv == .object) pv.object else null) else null;
+    const providers_obj: ?std.json.ObjectMap = blk: {
+        const providers_val = config.loadProviders(a, io, env, models_file_override) catch |err| switch (err) {
+            error.InvalidModelsConfig, error.InvalidModelsEnvJson, error.ModelsEnvJsonTooLarge, error.InvalidBaseUrl, error.OutOfMemory, error.Canceled => return err,
+            else => break :blk null,
+        };
+        break :blk if (providers_val) |pv| (if (pv == .object) pv.object else null) else null;
+    };
     const stored_auth = oauth.loadAll(a, io, env) catch &[_]oauth.NamedCredential{};
     const now = oauth.nowEpochSeconds(io);
 
     const user_settings = settings_mod.load(a, io, launch_cwd, env) catch settings_mod.Settings{};
     const def_prov = user_settings.default_provider orelse "openai";
+    if (!config.isSafeIdentifier(def_prov)) return error.InvalidSettings;
     try writer.print("Default provider: {s}\n", .{def_prov});
     if (path) |p| try writer.print("Models file:      {s}\n", .{p});
     if (auth_path) |ap| try writer.print("Auth file:        {s}\n", .{ap});
@@ -1584,6 +1871,7 @@ fn authStatus(
     var has_mcp_auth = false;
     for (stored_auth) |sc| {
         if (!std.mem.startsWith(u8, sc.provider, "mcp:")) continue;
+        if (!config.isSafeIdentifier(sc.provider)) continue;
         if (!has_mcp_auth) {
             try writer.writeAll("\nMCP OAuth tokens (redacted):\n");
             has_mcp_auth = true;
@@ -2115,6 +2403,13 @@ const plugin_dts_template =
 // Unit tests
 // -----------------------------------------------------------------------------
 
+fn syncHeaderValue(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+    }
+    return null;
+}
+
 test "auth, models, and mcp subcommands manage private JSON configs without leaking secrets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2174,11 +2469,13 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{ "add", "docs", "--", "npx", "-y", "docs-mcp" }, &out.writer);
     out.clearRetainingCapacity();
-    try runMcp(std.testing.io, a, ".", &env, &.{ "add", "remote", "--url", "https://mcp.example.com/mcp", "--oauth" }, &out.writer);
+    try runMcp(std.testing.io, a, ".", &env, &.{ "add", "remote", "--url", "https://mcp-user:mcp-pass-123@mcp.example.com/mcp", "--oauth" }, &out.writer);
     out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "docs  [user]  stdio") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "remote  [user]  http  url=https://mcp.example.com/mcp  oauth=login-required") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "mcp-user") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "mcp-pass-123") == null);
     out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{ "remove", "docs" }, &out.writer);
     try runMcp(std.testing.io, a, ".", &env, &.{ "remove", "remote" }, &out.writer);
@@ -2310,7 +2607,1165 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     try std.testing.expectEqual(@as(usize, 1), loaded_after.sandbox_extra_write_paths.len);
 }
 
+test "auth status and model sync reject unsafe provider identifiers without echoing them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+    const models_path = try std.fs.path.join(std.testing.allocator, &.{ agent_dir, "models.json" });
+    defer std.testing.allocator.free(models_path);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    // Valid identifiers are accepted and listed.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data = "{\"providers\":{\"my-relay_1.2\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"models/gpt-4o-mini\"}]}}}",
+    });
+    try runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "my-relay_1.2") != null);
+    const targets = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    var found_custom = false;
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.provider, "my-relay_1.2")) found_custom = true;
+    }
+    try std.testing.expect(found_custom);
+
+    // Provider names with control/BiDi/format characters fail with InvalidModelsConfig.
+    const bad_names = [_][]const u8{ "bad\\u202ename", "bad\\u200ename", "bad\\u200fname", "bad\\u061cname", "bad\\u206aname", "bad\\u009bname" };
+    for (bad_names) |escaped| {
+        const raw = try std.fmt.allocPrint(a, "{{\"providers\":{{\"{s}\":{{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{{\"id\":\"m\"}}]}}}}}}", .{escaped});
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = models_path, .data = raw });
+
+        out.clearRetainingCapacity();
+        try std.testing.expectError(error.InvalidModelsConfig, runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "bad") == null);
+        try std.testing.expectEqual(@as(usize, 0), out.written().len);
+
+        out.clearRetainingCapacity();
+        try std.testing.expectError(error.InvalidModelsConfig, runModels(std.testing.io, a, ".", &env, &.{ "sync", "--no-models-dev" }, &out.writer));
+        try std.testing.expectEqual(@as(usize, 0), out.written().len);
+
+        out.clearRetainingCapacity();
+        try std.testing.expectError(error.InvalidModelsConfig, runModels(std.testing.io, a, ".", &env, &.{"list"}, &out.writer));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "bad") == null);
+        try std.testing.expectError(error.InvalidModelsConfig, collectSyncTargets(a, std.testing.io, ".", &env, null, null));
+    }
+
+    // A safe models.json with an unsafe settings default provider is rejected before printing it.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data = "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+    });
+    const settings_path = try std.fs.path.join(a, &.{ agent_dir, "settings.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = settings_path, .data = "{\"defaultProvider\":\"evil\\u202eprovider\"}" });
+    out.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidSettings, runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "evil") == null);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+
+    // An unsafe auth.json MCP key is not echoed.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = settings_path, .data = "{}" });
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = auth_path, .data = "{\"mcp:evil\\u200ename\":{\"type\":\"api_key\",\"key\":\"sk-redacted\"}}" });
+    out.clearRetainingCapacity();
+    try runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "evil") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "sk-redacted") == null);
+
+    // set-default rejects control/format characters in model ids.
+    out.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidModelsArguments, runModels(std.testing.io, a, ".", &env, &.{ "set-default", "p/bad\u{202e}id" }, &out.writer));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    out.clearRetainingCapacity();
+    try runModels(std.testing.io, a, ".", &env, &.{ "set-default", "p/models/gpt-4o-mini" }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "p/models/gpt-4o-mini") != null);
+}
+
 test {
     _ = plugin_install;
     _ = self_update;
+}
+
+test "auth status and model sync apply and validate ZPI_MODELS_JSON" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+    try env.put("ENVONLY_KEY", "env-only-secret-value");
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"envonly\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"apiKey\":\"$ENVONLY_KEY\",\"models\":[{\"id\":\"m\"}]},\"openai\":{\"baseUrl\":\"http://127.0.0.1:2/v1\",\"apiKey\":\"$ENVONLY_KEY\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    try runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer);
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "envonly") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "$ENVONLY_KEY: set") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "env-only-secret-value") == null);
+
+    const targets = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    var saw_envonly = false;
+    var saw_openai = false;
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.provider, "envonly")) {
+            saw_envonly = true;
+            try std.testing.expectEqualStrings("env-only-secret-value", target.credential);
+            try std.testing.expectEqualStrings("http://127.0.0.1:1/v1/models", target.models_url);
+        }
+        if (std.mem.eql(u8, target.provider, "openai")) {
+            saw_openai = true;
+            try std.testing.expectEqualStrings("http://127.0.0.1:2/v1/models", target.models_url);
+            try std.testing.expectEqualStrings("env-only-secret-value", target.credential);
+        }
+    }
+    try std.testing.expect(saw_envonly and saw_openai);
+
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"bad\\u202ename\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"apiKey\":\"marker-secret\",\"models\":[{\"id\":\"m\"}]}}}");
+    out.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidModelsEnvJson, runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try std.testing.expectError(error.InvalidModelsEnvJson, runModels(std.testing.io, a, ".", &env, &.{ "sync", "--no-models-dev" }, &out.writer));
+    try std.testing.expectError(error.InvalidModelsEnvJson, collectSyncTargets(a, std.testing.io, ".", &env, null, null));
+}
+
+test "model sync credentials follow the effective endpoint and source binding" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("OPENAI_API_KEY", "env-key");
+
+    // Env key bound to the built-in endpoint is dropped when inline config retargets the provider.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:7/v1\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+    const no_cred = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    for (no_cred) |target| try std.testing.expect(!std.mem.eql(u8, target.provider, "openai"));
+
+    // Inline config supplying its own key for the new endpoint syncs with that key.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:7/v1\",\"apiKey\":\"inline-key\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+    const inline_targets = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    var saw_inline = false;
+    for (inline_targets) |target| {
+        if (std.mem.eql(u8, target.provider, "openai")) {
+            saw_inline = true;
+            try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/models", target.models_url);
+            try std.testing.expectEqualStrings("inline-key", target.credential);
+        }
+    }
+    try std.testing.expect(saw_inline);
+
+    // Env base URL and env key are one source and sync together.
+    _ = env.swapRemove("ZPI_MODELS_JSON");
+    try env.put("OPENAI_BASE_URL", "http://127.0.0.1:8/v1");
+    const env_pair = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    var saw_env = false;
+    for (env_pair) |target| {
+        if (std.mem.eql(u8, target.provider, "openai")) {
+            saw_env = true;
+            try std.testing.expectEqualStrings("http://127.0.0.1:8/v1/models", target.models_url);
+            try std.testing.expectEqualStrings("env-key", target.credential);
+        }
+    }
+    try std.testing.expect(saw_env);
+
+    // auth.json credentials follow their stored endpoint binding.
+    _ = env.swapRemove("OPENAI_BASE_URL");
+    _ = env.swapRemove("OPENAI_API_KEY");
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"bound-key","endpoint":"http://127.0.0.1:9/v1"}}
+    });
+    try env.put("ZPI_AUTH_FILE", auth_path);
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+    const bound = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    var saw_bound = false;
+    for (bound) |target| {
+        if (std.mem.eql(u8, target.provider, "openai")) {
+            saw_bound = true;
+            try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/models", target.models_url);
+            try std.testing.expectEqualStrings("bound-key", target.credential);
+        }
+    }
+    try std.testing.expect(saw_bound);
+
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:10/v1\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+    const mismatched = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    for (mismatched) |target| try std.testing.expect(!std.mem.eql(u8, target.provider, "openai"));
+}
+
+test "custom provider onboarding stores normalized base URL and binds auth endpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers.txt",
+        .data = "7\ncustomrelay\nHTTP://127.0.0.1:9/v1/\n1\ninit-model\ninit-secret-key\n",
+    });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "init-secret-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved custom provider 'customrelay' (http://127.0.0.1:9/v1)") != null);
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    const models_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    const models_parsed = try std.json.parseFromSlice(std.json.Value, a, models_text, .{});
+    const provider_obj = models_parsed.value.object.get("providers").?.object.get("customrelay").?.object;
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", provider_obj.get("baseUrl").?.string);
+
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    const auth_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(64 * 1024));
+    const auth_parsed = try std.json.parseFromSlice(std.json.Value, a, auth_text, .{});
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", auth_parsed.value.object.get("customrelay").?.object.get("endpoint").?.string);
+
+    // The stored credential resolves for actual requests to the saved endpoint.
+    const selection = try config.load(a, std.testing.io, &env, .{
+        .provider = "customrelay",
+        .model = "init-model",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", selection.endpoint);
+    try std.testing.expectEqualStrings("init-secret-key", selection.api_key);
+}
+
+test "repeated init replaces stale models.json apiKey with saved auth credential" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const models_path = try std.fs.path.join(std.testing.allocator, &.{ agent_dir, "models.json" });
+    defer std.testing.allocator.free(models_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{
+        \\  "customrelay":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"fixture-old","models":[{"id":"init-model"}]},
+        \\  "openai":{"apiKey":"fixture-openai"}
+        \\}}
+        ,
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers.txt",
+        .data = "7\ncustomrelay\nhttp://127.0.0.1:9/v1\n1\ninit-model\nnew-custom-key\n1\nnew-openai-key\n",
+    });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "fixture-old") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "fixture-openai") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-custom-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-openai-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved custom provider 'customrelay'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved openai API key") != null);
+
+    const models_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    const models_parsed = try std.json.parseFromSlice(std.json.Value, a, models_text, .{});
+    const providers = models_parsed.value.object.get("providers").?.object;
+    try std.testing.expect(providers.get("customrelay").?.object.get("apiKey") == null);
+    try std.testing.expect(providers.get("openai").?.object.get("apiKey") == null);
+
+    const custom_selection = try config.load(a, std.testing.io, &env, .{
+        .provider = "customrelay",
+        .model = "init-model",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("new-custom-key", custom_selection.api_key);
+    const openai_selection = try config.load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-5",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("new-openai-key", openai_selection.api_key);
+}
+
+test "custom init clears endpoint-bound credentials and headers when base url changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"relay":{
+        \\  "api":"openai-completions",
+        \\  "baseUrl":"http://127.0.0.1:9/v1",
+        \\  "apiKey":"old-relay-key",
+        \\  "headers":{"Authorization":"Bearer provider-secret","X-Provider":"old"},
+        \\  "models":[
+        \\    {"id":"m","headers":{"X-Model":"old-model-header"}},
+        \\    {"id":"pinned","baseUrl":"http://127.0.0.1:11/v1","headers":{"X-Pinned-Model":"pinned-model-header"}}
+        \\  ],
+        \\  "modelOverrides":{
+        \\    "m":{"headers":{"X-Override":"old-override-header"}},
+        \\    "pinned":{"headers":{"X-Pinned-Override":"pinned-override-header"}}
+        \\  }
+        \\}}}
+        ,
+    });
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = auth_path,
+        .data = "{\"relay\":{\"type\":\"api_key\",\"key\":\"old-auth-key\",\"endpoint\":\"http://127.0.0.1:9/v1\"}}\n",
+    });
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers.txt",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\n\n",
+    });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Endpoint changed for 'relay'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "no API key was entered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "old-relay-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "old-auth-key") == null);
+
+    const models_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    const models_parsed = try std.json.parseFromSlice(std.json.Value, a, models_text, .{});
+    const relay = models_parsed.value.object.get("providers").?.object.get("relay").?.object;
+    try std.testing.expectEqualStrings("http://127.0.0.1:10/v1", relay.get("baseUrl").?.string);
+    try std.testing.expect(relay.get("apiKey") == null or !std.mem.eql(u8, relay.get("apiKey").?.string, "old-relay-key"));
+    try std.testing.expect(relay.get("headers") == null);
+    const models_arr = relay.get("models").?.array;
+    try std.testing.expect(models_arr.items[0].object.get("headers") == null);
+    try std.testing.expect(models_arr.items[1].object.get("headers") != null);
+    const overrides = relay.get("modelOverrides").?.object;
+    try std.testing.expect(overrides.get("m").?.object.get("headers") == null);
+    try std.testing.expect(overrides.get("pinned").?.object.get("headers") != null);
+
+    const selection = try config.load(a, std.testing.io, &env, .{
+        .provider = "relay",
+        .model = "m",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:10/v1", selection.base_endpoint);
+    try std.testing.expect(!std.mem.eql(u8, selection.api_key, "old-relay-key"));
+    try std.testing.expect(!std.mem.eql(u8, selection.api_key, "old-auth-key"));
+    try std.testing.expectEqual(@as(usize, 0), selection.headers.len);
+
+    const pinned_selection = try config.load(a, std.testing.io, &env, .{
+        .provider = "relay",
+        .model = "pinned",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:11/v1", pinned_selection.base_endpoint);
+    try std.testing.expectEqualStrings("pinned-model-header", syncHeaderValue(pinned_selection.headers, "x-pinned-model").?);
+    try std.testing.expectEqualStrings("pinned-override-header", syncHeaderValue(pinned_selection.headers, "x-pinned-override").?);
+    try std.testing.expect(syncHeaderValue(pinned_selection.headers, "x-model") == null);
+
+    const targets = try collectSyncTargets(a, std.testing.io, ".", &env, null, null);
+    var saw_relay = false;
+    for (targets) |target| {
+        if (!std.mem.eql(u8, target.provider, "relay")) continue;
+        saw_relay = true;
+        try std.testing.expectEqualStrings("http://127.0.0.1:10/v1/models", target.models_url);
+        try std.testing.expect(!std.mem.eql(u8, target.credential, "old-relay-key"));
+        try std.testing.expect(syncHeaderValue(target.extra_headers, "authorization") == null);
+        try std.testing.expect(syncHeaderValue(target.extra_headers, "x-provider") == null);
+    }
+    try std.testing.expect(saw_relay);
+}
+
+test "custom init keeps same-endpoint credentials and headers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data = "{\"providers\":{\"same\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"keep-same-key\",\"headers\":{\"X-Same\":\"provider\"},\"models\":[{\"id\":\"m\",\"headers\":{\"X-Model-Same\":\"model\"}}],\"modelOverrides\":{\"m\":{\"headers\":{\"X-Override-Same\":\"override\"}}}}}}\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_keep.txt",
+        .data = "7\nsame\nHTTP://127.0.0.1:9/v1/\n1\nm\n\n",
+    });
+    const keep_input = try tmp.dir.openFile(std.testing.io, "answers_keep.txt", .{});
+    defer keep_input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, keep_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Endpoint changed") == null);
+
+    const kept = try config.load(a, std.testing.io, &env, .{
+        .provider = "same",
+        .model = "m",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("keep-same-key", kept.api_key);
+    try std.testing.expectEqualStrings("provider", syncHeaderValue(kept.headers, "x-same").?);
+    try std.testing.expectEqualStrings("model", syncHeaderValue(kept.headers, "x-model-same").?);
+    try std.testing.expectEqualStrings("override", syncHeaderValue(kept.headers, "x-override-same").?);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_new.txt",
+        .data = "7\nsame\nhttp://127.0.0.1:9/v1\n1\nm\nnew-same-key\n",
+    });
+    const new_input = try tmp.dir.openFile(std.testing.io, "answers_new.txt", .{});
+    defer new_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try runInit(std.testing.io, a, ".", &env, new_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Endpoint changed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-same-key") == null);
+
+    const replaced = try config.load(a, std.testing.io, &env, .{
+        .provider = "same",
+        .model = "m",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("new-same-key", replaced.api_key);
+    try std.testing.expectEqualStrings("provider", syncHeaderValue(replaced.headers, "x-same").?);
+    try std.testing.expectEqualStrings("model", syncHeaderValue(replaced.headers, "x-model-same").?);
+    try std.testing.expectEqualStrings("override", syncHeaderValue(replaced.headers, "x-override-same").?);
+}
+
+test "custom init keeps old models credential when auth save fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    const original_models = "{\"providers\":{\"relay\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"old-relay-key\",\"models\":[{\"id\":\"m\"}]}}}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = models_path, .data = original_models });
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = auth_path, .data = "{broken" });
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers.txt",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\nnew-relay-key\n",
+    });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try std.testing.expectError(error.InvalidAuthFile, runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-relay-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "old-relay-key") == null);
+
+    const models_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    try std.testing.expectEqualStrings(original_models, models_after);
+    const auth_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(4096));
+    try std.testing.expectEqualStrings("{broken", auth_after);
+    const kept = try config.load(a, std.testing.io, &env, .{
+        .provider = "relay",
+        .model = "m",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", kept.base_endpoint);
+    try std.testing.expectEqualStrings("old-relay-key", kept.api_key);
+}
+
+test "custom init restores previous auth when models write fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    const original_auth = "{\"relay\":{\"type\":\"api_key\",\"key\":\"old-auth-key\",\"endpoint\":\"http://127.0.0.1:9/v1\"}}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = auth_path, .data = original_auth });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocker", .data = "not a directory" });
+    const blocked_models = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/blocker/models.json", .{tmp.sub_path});
+    try env.put("ZPI_MODELS_FILE", blocked_models);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers.txt",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\nnew-relay-key\n",
+    });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var failure: ?anyerror = null;
+    runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer) catch |err| {
+        failure = err;
+    };
+    try std.testing.expect(failure != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-relay-key") == null);
+
+    const auth_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(64 * 1024));
+    try std.testing.expectEqualStrings(original_auth, auth_after);
+    const cred = (try oauth.load(a, std.testing.io, &env, "relay")).?;
+    try std.testing.expectEqualStrings("old-auth-key", cred.access);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", cred.endpoint.?);
+}
+
+test "built-in init keeps custom-endpoint models apiKey on endpoint conflict" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data = "{\"providers\":{\"openai\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"old-openai-key\",\"headers\":{\"X-OpenAI-Old\":\"old\"}}}}\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers.txt", .data = "1\nnew-openai-key\n" });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved openai API key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Kept existing models.json apiKey for 'openai'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup complete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-openai-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "old-openai-key") == null);
+
+    const models_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    const models_parsed = try std.json.parseFromSlice(std.json.Value, a, models_text, .{});
+    const openai = models_parsed.value.object.get("providers").?.object.get("openai").?.object;
+    try std.testing.expectEqualStrings("old-openai-key", openai.get("apiKey").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", openai.get("baseUrl").?.string);
+    try std.testing.expect(openai.get("headers") != null);
+    const auth_cred = (try oauth.load(a, std.testing.io, &env, "openai")).?;
+    try std.testing.expectEqualStrings("new-openai-key", auth_cred.access);
+
+    const selection = try config.load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-5",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", selection.base_endpoint);
+    try std.testing.expectEqualStrings("old-openai-key", selection.api_key);
+    try std.testing.expectEqualStrings("old", syncHeaderValue(selection.headers, "x-openai-old").?);
+}
+
+test "built-in init degrades when models.json cannot be read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = models_path, .data = "{not valid json" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers.txt", .data = "1\nsaved-openai-key\n" });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved openai API key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Warning: models.json could not be read or is invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup complete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "saved-openai-key") == null);
+    const models_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(4096));
+    try std.testing.expectEqualStrings("{not valid json", models_after);
+    const cred = (try oauth.load(a, std.testing.io, &env, "openai")).?;
+    try std.testing.expectEqualStrings("saved-openai-key", cred.access);
+    const settings_path = try std.fs.path.join(a, &.{ agent_dir, "settings.json" });
+    const settings_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, settings_path, a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, settings_text, "gpt-5") != null);
+
+    // Oversized models.json (stream limit) follows the same degraded path.
+    const big_agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent-big" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, big_agent_dir);
+    try env.put("PI_CODING_AGENT_DIR", big_agent_dir);
+    const big_models_path = try std.fs.path.join(a, &.{ big_agent_dir, "models.json" });
+    const big_bytes = try std.testing.allocator.alloc(u8, max_file_bytes + 1);
+    defer std.testing.allocator.free(big_bytes);
+    @memset(big_bytes, ' ');
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = big_models_path, .data = big_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers_big.txt", .data = "1\nbig-openai-key\n" });
+    const big_input = try tmp.dir.openFile(std.testing.io, "answers_big.txt", .{});
+    defer big_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try runInit(std.testing.io, a, ".", &env, big_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Warning: models.json could not be read or is invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup complete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "big-openai-key") == null);
+    const big_cred = (try oauth.load(a, std.testing.io, &env, "openai")).?;
+    try std.testing.expectEqualStrings("big-openai-key", big_cred.access);
+}
+
+test "built-in init cleanup compares stored OAuth credential endpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+
+    // OAuth login binds the env-overridden endpoint. A models.json apiKey on
+    // the built-in endpoint must be kept so the pinned endpoint stays usable.
+    try env.put("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/v1");
+    _ = try oauth.save(a, std.testing.io, &env, "anthropic", .{
+        .kind = .oauth,
+        .access = "oauth-custom-token",
+        .refresh = "oauth-refresh",
+        .expires = 4102444800,
+        .endpoint = env.get("ANTHROPIC_BASE_URL"),
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data = "{\"providers\":{\"anthropic\":{\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com/v1\",\"apiKey\":\"old-official-key\",\"models\":[{\"id\":\"claude-sonnet-4-5\"}]}}}",
+    });
+    try std.testing.expectEqual(
+        ModelApiKeyCleanup.kept_endpoint_conflict,
+        try removeProviderModelApiKey(a, std.testing.io, ".", &env, "anthropic"),
+    );
+    const kept_models = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, kept_models, "old-official-key") != null);
+    const official = try config.load(a, std.testing.io, &env, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-5",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1", official.base_endpoint);
+    try std.testing.expectEqualStrings("old-official-key", official.api_key);
+
+    // Same endpoint: the stored OAuth credential serves the pinned endpoint,
+    // so the stale models.json key is removed.
+    try env.put("ANTHROPIC_BASE_URL", "http://127.0.0.1:10/v1");
+    _ = try oauth.save(a, std.testing.io, &env, "anthropic", .{
+        .kind = .oauth,
+        .access = "oauth-same-token",
+        .refresh = "oauth-same-refresh",
+        .expires = 4102444800,
+        .endpoint = env.get("ANTHROPIC_BASE_URL"),
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = models_path,
+        .data = "{\"providers\":{\"anthropic\":{\"api\":\"anthropic-messages\",\"baseUrl\":\"http://127.0.0.1:10/v1\",\"apiKey\":\"old-same-key\",\"models\":[{\"id\":\"claude-sonnet-4-5\"}]}}}",
+    });
+    try std.testing.expectEqual(
+        ModelApiKeyCleanup.removed,
+        try removeProviderModelApiKey(a, std.testing.io, ".", &env, "anthropic"),
+    );
+    const same = try config.load(a, std.testing.io, &env, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-5",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:10/v1", same.base_endpoint);
+    try std.testing.expectEqualStrings("oauth-same-token", same.api_key);
+}
+
+test "built-in init preserves custom-endpoint auth credential across repeated init" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+
+    // First init: custom provider named openai with a custom endpoint stores
+    // the key only in auth.json and leaves no models.json apiKey.
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_custom.txt",
+        .data = "7\nopenai\nhttp://127.0.0.1:9/v1\n1\ninit-model\ncustom-openai-key\n",
+    });
+    const custom_input = try tmp.dir.openFile(std.testing.io, "answers_custom.txt", .{});
+    defer custom_input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, custom_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved custom provider 'openai'") != null);
+    const first = try config.load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "init-model",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", first.base_endpoint);
+    try std.testing.expectEqualStrings("custom-openai-key", first.api_key);
+
+    // Second init: built-in OpenAI targets the official endpoint. It must not
+    // overwrite the credential bound to the custom endpoint.
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_builtin.txt",
+        .data = "1\nnew-openai-key\n",
+    });
+    const builtin_input = try tmp.dir.openFile(std.testing.io, "answers_builtin.txt", .{});
+    defer builtin_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try runInit(std.testing.io, a, ".", &env, builtin_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Kept existing auth.json credential for 'openai'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup canceled.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved openai API key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup complete") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "custom-openai-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "new-openai-key") == null);
+
+    const kept_cred = (try oauth.load(a, std.testing.io, &env, "openai")).?;
+    try std.testing.expectEqualStrings("custom-openai-key", kept_cred.access);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", kept_cred.endpoint.?);
+    const final = try config.load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "init-model",
+        .models_file = models_path,
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", final.base_endpoint);
+    try std.testing.expectEqualStrings("custom-openai-key", final.api_key);
+
+    // Same endpoint: overwriting the stored credential proceeds normally.
+    const same_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent-same" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, same_dir);
+    try env.put("PI_CODING_AGENT_DIR", same_dir);
+    const same_models_path = try std.fs.path.join(a, &.{ same_dir, "models.json" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_same_custom.txt",
+        .data = "7\nopenai\nhttps://api.openai.com/v1\n1\nsame-model\nold-same-endpoint-key\n",
+    });
+    const same_custom_input = try tmp.dir.openFile(std.testing.io, "answers_same_custom.txt", .{});
+    defer same_custom_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try runInit(std.testing.io, a, ".", &env, same_custom_input, &.{}, &out.writer);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_same_builtin.txt",
+        .data = "1\nreplacement-openai-key\n",
+    });
+    const same_builtin_input = try tmp.dir.openFile(std.testing.io, "answers_same_builtin.txt", .{});
+    defer same_builtin_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try runInit(std.testing.io, a, ".", &env, same_builtin_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Kept existing auth.json credential") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved openai API key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup complete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "replacement-openai-key") == null);
+    const replaced_cred = (try oauth.load(a, std.testing.io, &env, "openai")).?;
+    try std.testing.expectEqualStrings("replacement-openai-key", replaced_cred.access);
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", replaced_cred.endpoint.?);
+    const replaced = try config.load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "same-model",
+        .models_file = same_models_path,
+    });
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", replaced.base_endpoint);
+    try std.testing.expectEqualStrings("replacement-openai-key", replaced.api_key);
+}
+
+test "built-in init blocks OAuth login when stored credential has another endpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+    _ = env.swapRemove("ANTHROPIC_BASE_URL");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const custom_endpoint = "http://127.0.0.1:9/v1";
+    _ = try oauth.save(a, std.testing.io, &env, "anthropic", .{
+        .kind = .oauth,
+        .access = "oauth-custom-token",
+        .refresh = "oauth-refresh",
+        .expires = 4102444800,
+        .endpoint = custom_endpoint,
+    });
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers.txt", .data = "2\n2\n" });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Kept existing auth.json credential for 'anthropic'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup canceled.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "oauth-custom-token") == null);
+
+    const kept = (try oauth.load(a, std.testing.io, &env, "anthropic")).?;
+    try std.testing.expectEqualStrings("oauth-custom-token", kept.access);
+    try std.testing.expectEqualStrings(custom_endpoint, kept.endpoint.?);
+
+    // OAuth target endpoint follows the provider's env override.
+    try env.put("ANTHROPIC_BASE_URL", custom_endpoint);
+    try std.testing.expect((try setupCredentialEndpointConflict(a, std.testing.io, &env, "anthropic", true)) == null);
+    try env.put("ANTHROPIC_BASE_URL", "http://127.0.0.1:10/v1");
+    const conflict = (try setupCredentialEndpointConflict(a, std.testing.io, &env, "anthropic", true)).?;
+    try std.testing.expectEqualStrings(custom_endpoint, conflict.existing);
+    try std.testing.expectEqualStrings("http://127.0.0.1:10/v1", conflict.target);
+}
+
+test "built-in init stops on invalid endpoint bindings and preserves stored credential" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const existing_endpoint = "http://127.0.0.1:9/v1";
+    _ = try oauth.save(a, std.testing.io, &env, "anthropic", .{
+        .kind = .oauth,
+        .access = "existing-oauth-token",
+        .refresh = "existing-refresh-token",
+        .expires = 4102444800,
+        .endpoint = existing_endpoint,
+    });
+    try env.put("ANTHROPIC_BASE_URL", "http://127.0.0.1:10/v1?token=leaked-env-secret");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers_invalid_env.txt", .data = "2\n2\n" });
+    const invalid_env_input = try tmp.dir.openFile(std.testing.io, "answers_invalid_env.txt", .{});
+    defer invalid_env_input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try std.testing.expectError(error.InvalidBaseUrl, runInit(std.testing.io, a, ".", &env, invalid_env_input, &.{}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "leaked-env-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "existing-oauth-token") == null);
+    const kept = (try oauth.load(a, std.testing.io, &env, "anthropic")).?;
+    try std.testing.expectEqualStrings("existing-oauth-token", kept.access);
+    try std.testing.expectEqualStrings(existing_endpoint, kept.endpoint.?);
+
+    // A stored credential whose endpoint cannot be normalized also stops setup.
+    _ = try oauth.save(a, std.testing.io, &env, "anthropic", .{
+        .kind = .oauth,
+        .access = "corrupt-endpoint-token",
+        .refresh = "corrupt-refresh-token",
+        .expires = 4102444800,
+        .endpoint = "not-a-url",
+    });
+    _ = env.swapRemove("ANTHROPIC_BASE_URL");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers_invalid_stored.txt", .data = "2\n2\n" });
+    const invalid_stored_input = try tmp.dir.openFile(std.testing.io, "answers_invalid_stored.txt", .{});
+    defer invalid_stored_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidBaseUrl, runInit(std.testing.io, a, ".", &env, invalid_stored_input, &.{}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "corrupt-endpoint-token") == null);
+    const kept_corrupt = (try oauth.load(a, std.testing.io, &env, "anthropic")).?;
+    try std.testing.expectEqualStrings("corrupt-endpoint-token", kept_corrupt.access);
+    try std.testing.expectEqualStrings("not-a-url", kept_corrupt.endpoint.?);
+
+    // Without an existing credential an invalid target still stops before login.
+    try std.testing.expect(try oauth.remove(a, std.testing.io, &env, "anthropic"));
+    try env.put("ANTHROPIC_BASE_URL", "ftp://127.0.0.1/v1");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers_invalid_new.txt", .data = "2\n2\n" });
+    const invalid_new_input = try tmp.dir.openFile(std.testing.io, "answers_invalid_new.txt", .{});
+    defer invalid_new_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidBaseUrl, runInit(std.testing.io, a, ".", &env, invalid_new_input, &.{}, &out.writer));
+    try std.testing.expect((try oauth.load(a, std.testing.io, &env, "anthropic")) == null);
+}
+
+test "init conflict message and custom provider output redact URL userinfo" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try oauth.save(a, std.testing.io, &env, "anthropic", .{
+        .kind = .oauth,
+        .access = "bound-access-token",
+        .refresh = "bound-refresh-token",
+        .expires = 4102444800,
+        .endpoint = "https://bound-user:bound-pass-123@existing.example/v1",
+    });
+    try env.put("ANTHROPIC_BASE_URL", "https://target-user:target-pass-123@target.example/v1");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "answers.txt", .data = "2\n2\n" });
+    const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
+    defer input.close(std.testing.io);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(std.testing.io, a, ".", &env, input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Kept existing auth.json credential for 'anthropic'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Setup canceled.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "https://existing.example/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "https://target.example/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "bound-user") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "bound-pass-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "target-user") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "target-pass-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "bound-access-token") == null);
+
+    const conflict = (try setupCredentialEndpointConflict(a, std.testing.io, &env, "anthropic", true)).?;
+    try std.testing.expectEqualStrings("https://existing.example/v1", conflict.existing);
+    try std.testing.expectEqualStrings("https://target.example/v1", conflict.target);
+
+    const custom_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent-custom" });
+    defer std.testing.allocator.free(custom_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, custom_dir);
+    try env.put("PI_CODING_AGENT_DIR", custom_dir);
+    _ = env.swapRemove("ANTHROPIC_BASE_URL");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "answers_custom.txt",
+        .data = "7\nrelay\nhttps://relay-user:relay-pass-123@127.0.0.1:9/v1\n1\nrelay-model\nrelay-api-key-secret\n",
+    });
+    const custom_input = try tmp.dir.openFile(std.testing.io, "answers_custom.txt", .{});
+    defer custom_input.close(std.testing.io);
+    out.clearRetainingCapacity();
+    try runInit(std.testing.io, a, ".", &env, custom_input, &.{}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Saved custom provider 'relay' (https://127.0.0.1:9/v1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "relay-user") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "relay-pass-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "relay-api-key-secret") == null);
+    const models_path = try std.fs.path.join(a, &.{ custom_dir, "models.json" });
+    const models_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, models_path, a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, models_text, "relay-user:relay-pass-123@127.0.0.1:9/v1") != null);
+}
+
+test "auth login refuses to replace a credential bound to another endpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    defer std.testing.allocator.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agent_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const existing_endpoint = "http://127.0.0.1:9/v1";
+    _ = try oauth.save(a, std.testing.io, &env, "opencode-go", .{
+        .kind = .api_key,
+        .access = "existing-opencode-token",
+        .endpoint = existing_endpoint,
+    });
+    try env.put("OPENCODE_GO_BASE_URL", "http://127.0.0.1:10/v1");
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try std.testing.expectError(error.CredentialEndpointConflict, runAuth(std.testing.io, a, ".", &env, &.{ "login", "opencode-go", "--code", "replacement-opencode-token" }, null, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Kept existing auth.json credential for 'opencode-go'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "existing-opencode-token") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "replacement-opencode-token") == null);
+    const kept = (try oauth.load(a, std.testing.io, &env, "opencode-go")).?;
+    try std.testing.expectEqualStrings("existing-opencode-token", kept.access);
+    try std.testing.expectEqualStrings(existing_endpoint, kept.endpoint.?);
+
+    const same_spelling = "HTTP://127.0.0.1:9/v1/";
+    try env.put("OPENCODE_GO_BASE_URL", same_spelling);
+    out.clearRetainingCapacity();
+    try runAuth(std.testing.io, a, ".", &env, &.{ "login", "opencode-go", "--code", "same-endpoint-token" }, null, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Logged in to 'opencode-go'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "same-endpoint-token") == null);
+    const replaced = (try oauth.load(a, std.testing.io, &env, "opencode-go")).?;
+    try std.testing.expectEqualStrings("same-endpoint-token", replaced.access);
+    try std.testing.expectEqualStrings(same_spelling, replaced.endpoint.?);
+}
+
+test "model sync uses provider endpoint and credentials when models override baseUrl" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{
+        \\  "split":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"provider-key","headers":{"X-Provider":"provider"},"models":[{"id":"m1","baseUrl":"http://127.0.0.1:5/v1","headers":{"X-Model":"model"}}]},
+        \\  "openai":{"api":"openai-completions","baseUrl":"http://127.0.0.1:8/v1","apiKey":"builtin-key","headers":{"X-Builtin":"builtin"},"models":[{"id":"gpt-4o-mini","baseUrl":"http://127.0.0.1:6/v1","headers":{"X-Builtin-Model":"model"}}]}
+        \\}}
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", path);
+
+    const targets = try collectSyncTargets(a, std.testing.io, ".", &env, path, null);
+    var saw_split = false;
+    var saw_openai = false;
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.provider, "split")) {
+            saw_split = true;
+            try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/models", target.models_url);
+            try std.testing.expectEqualStrings("provider-key", target.credential);
+            try std.testing.expectEqualStrings("provider", syncHeaderValue(target.extra_headers, "x-provider").?);
+            try std.testing.expect(syncHeaderValue(target.extra_headers, "x-model") == null);
+        }
+        if (std.mem.eql(u8, target.provider, "openai")) {
+            saw_openai = true;
+            try std.testing.expectEqualStrings("http://127.0.0.1:8/v1/models", target.models_url);
+            try std.testing.expectEqualStrings("builtin-key", target.credential);
+            try std.testing.expectEqualStrings("builtin", syncHeaderValue(target.extra_headers, "x-builtin").?);
+            try std.testing.expect(syncHeaderValue(target.extra_headers, "x-builtin-model") == null);
+        }
+    }
+    try std.testing.expect(saw_split and saw_openai);
+}
+
+test "model sync skips unresolved credentials and filters targets before resolution" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 17 * 1024);
+    @memset(big, 'x');
+    const models_json_text = try std.fmt.allocPrint(a,
+        \\{{"providers":{{
+        \\  "sync-a":{{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","apiKey":"key-a","models":[{{"id":"m"}}]}},
+        \\  "sync-b":{{"api":"openai-completions","baseUrl":"http://127.0.0.1:2/v1","apiKey":"$ZPI_SYNC_UNSET_KEY","models":[{{"id":"m"}}]}},
+        \\  "sync-c":{{"api":"openai-completions","baseUrl":"http://127.0.0.1:3/v1","apiKey":"bad\ncredential","models":[{{"id":"m"}}]}},
+        \\  "sync-d":{{"api":"openai-completions","baseUrl":"http://127.0.0.1:4/v1","headers":{{"X-Big":"{s}"}},"models":[{{"id":"m"}}]}},
+        \\  "sync-e":{{"api":"openai-completions","baseUrl":"http://127.0.0.1:5/v1","apiKey":"key-e","models":[{{"id":"m"}}]}}
+        \\}}}}
+    , .{big});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = models_json_text });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", path);
+
+    // Best-effort unfiltered sync skips providers whose credentials cannot resolve.
+    const targets = try collectSyncTargets(a, std.testing.io, ".", &env, path, null);
+    var saw_a = false;
+    var saw_e = false;
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.provider, "sync-a")) saw_a = true;
+        if (std.mem.eql(u8, target.provider, "sync-e")) saw_e = true;
+        try std.testing.expect(!std.mem.eql(u8, target.provider, "sync-b"));
+        try std.testing.expect(!std.mem.eql(u8, target.provider, "sync-c"));
+        try std.testing.expect(!std.mem.eql(u8, target.provider, "sync-d"));
+    }
+    try std.testing.expect(saw_a and saw_e);
+
+    // Filtering happens before resolving credentials, so a missing env key on
+    // an unrelated provider cannot fail the requested provider's sync.
+    const filtered = try collectSyncTargets(a, std.testing.io, ".", &env, path, "sync-a");
+    try std.testing.expectEqual(@as(usize, 1), filtered.len);
+    try std.testing.expectEqualStrings("sync-a", filtered[0].provider);
+    try std.testing.expectEqualStrings("key-a", filtered[0].credential);
+
+    const filtered_e = try collectSyncTargets(a, std.testing.io, ".", &env, path, "sync-e");
+    try std.testing.expectEqual(@as(usize, 1), filtered_e.len);
+    try std.testing.expectEqualStrings("sync-e", filtered_e[0].provider);
+    try std.testing.expectEqualStrings("key-e", filtered_e[0].credential);
 }

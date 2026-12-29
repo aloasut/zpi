@@ -379,6 +379,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "platform", .module = platform }, .{ .name = "sort", .module = sort_mod } },
     });
+    const plan_tools = b.createModule(.{ .root_source_file = b.path("src/tools/plan_tools.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "text", .module = text_mod } } });
     const harness = b.addModule("harness", .{
         .root_source_file = b.path("src/runtime/harness.zig"),
         .target = target,
@@ -399,7 +400,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "worktree", .module = worktree },
             .{ .name = "system_prompt", .module = b.createModule(.{ .root_source_file = b.path("src/cli/system_prompt.zig"), .target = target, .optimize = optimize }) },
             .{ .name = "recent_session", .module = recent_session },
-            .{ .name = "plan_tools", .module = b.createModule(.{ .root_source_file = b.path("src/tools/plan_tools.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "text", .module = text_mod } } }) },
+            .{ .name = "plan_tools", .module = plan_tools },
         },
     });
     const doctor = b.createModule(.{
@@ -552,6 +553,7 @@ pub fn build(b: *std.Build) void {
     const mcp_tests = b.addTest(.{ .name = "mcp-tests", .root_module = mcp });
     const mcp_tool_tests = b.addTest(.{ .name = "mcp-tool-tests", .root_module = mcp_tools });
     const extension_tool_tests = b.addTest(.{ .name = "extension-tool-tests", .root_module = extension_tools });
+    const plan_tool_tests = b.addTest(.{ .name = "plan-tool-tests", .root_module = plan_tools });
     const replacement_tests = b.addTest(.{ .name = "replacement-tests", .root_module = replacements });
     const search_tests = b.addTest(.{ .name = "search-tests", .root_module = search });
     const web_fetch_tests = b.addTest(.{ .name = "web-fetch-tests", .root_module = web_fetch });
@@ -816,6 +818,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(mcp_server_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_tool_tests).step);
     test_step.dependOn(&b.addRunArtifact(extension_tool_tests).step);
+    test_step.dependOn(&b.addRunArtifact(plan_tool_tests).step);
     test_step.dependOn(&b.addRunArtifact(prompt_template_tests).step);
     test_step.dependOn(&b.addRunArtifact(pi_session_tests).step);
     test_step.dependOn(&b.addRunArtifact(openai_tests).step);

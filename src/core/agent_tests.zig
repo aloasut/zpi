@@ -1353,3 +1353,135 @@ test "agent fallback_hook advances through fallback chain, skips after partial o
         try std.testing.expectEqualStrings("recovered after fallback overflow", rt.messages.items[rt.messages.items.len - 1].content[0].text);
     }
 }
+
+test "fail-stop unattended batches run read-only tools serially and stop before later calls" {
+    const State = struct {
+        turns: usize = 0,
+        executed: [2]bool = .{ false, false },
+    };
+    const Provider = struct {
+        fn run(ctx: *anyopaque, a: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const st: *State = @ptrCast(@alignCast(ctx));
+            st.turns += 1;
+            if (st.turns != 1) {
+                try sink.emit(sink.context, .start);
+                try sink.emit(sink.context, .{ .text_delta = "must not be requested" });
+                try sink.emit(sink.context, .{ .done = .stop });
+                return;
+            }
+            try sink.emit(sink.context, .start);
+            const first = try std.json.parseFromSlice(std.json.Value, a, "{\"index\":0}", .{});
+            defer first.deinit();
+            const second = try std.json.parseFromSlice(std.json.Value, a, "{\"index\":1}", .{});
+            defer second.deinit();
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "c1", .name = "ro_tool", .arguments = first.value } } });
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = .{ .id = "c2", .name = "ro_tool", .arguments = second.value } } });
+            try sink.emit(sink.context, .{ .done = .tool_use });
+        }
+    };
+    const RoTool = struct {
+        fn exec(ctx: ?*anyopaque, _: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
+            const st: *State = @ptrCast(@alignCast(ctx.?));
+            const index = args.object.get("index").?.integer;
+            st.executed[@intCast(index)] = true;
+            if (index == 0) return error.PathOutsideWorkspace;
+            return .{ .text = "second ran" };
+        }
+    };
+    var st = State{};
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "ro_tool", .description = "ro", .parameters = .null },
+        .read_only_concurrent = true,
+        .context = &st,
+        .execute = RoTool.exec,
+    }};
+    var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &st, .run_fn = Provider.run }, &tools, "/tmp");
+    defer rt.deinit();
+    rt.fail_stop_on_denial = true;
+    var events = Events{};
+    try std.testing.expectError(error.PathOutsideWorkspace, rt.prompt("go", .{ .context = &events, .emit = Events.emit }));
+    try std.testing.expect(st.executed[0]);
+    try std.testing.expect(!st.executed[1]);
+    try std.testing.expectEqual(@as(usize, 1), st.turns);
+}
+
+test "request snapshot keeps unavailable enabled tools for stale calls but not tools outside the offered set" {
+    const Flaky = struct {
+        available: bool = true,
+        runs: usize = 0,
+        fn isAvailable(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.available;
+        }
+    };
+    const FlakyTool = struct {
+        fn exec(ctx: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const st: *Flaky = @ptrCast(@alignCast(ctx.?));
+            st.runs += 1;
+            st.available = false;
+            return .{ .text = "crashed", .is_error = true };
+        }
+    };
+    const StableTool = struct {
+        fn exec(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "ok" };
+        }
+    };
+    const Provider = struct {
+        turn: usize = 0,
+        fn run(ctx: *anyopaque, a: std.mem.Allocator, _: []const model.Message, definitions: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.turn += 1;
+            try sink.emit(sink.context, .start);
+            const args = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+            defer args.deinit();
+            switch (self.turn) {
+                1 => {
+                    try std.testing.expectEqual(@as(usize, 2), definitions.len);
+                    try std.testing.expectEqualStrings("stable", definitions[0].name);
+                    try std.testing.expectEqualStrings("flaky", definitions[1].name);
+                    try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "crash", .name = "flaky", .arguments = args.value } } });
+                    try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = .{ .id = "stale-same", .name = "flaky", .arguments = args.value } } });
+                    try sink.emit(sink.context, .{ .done = .tool_use });
+                },
+                2 => {
+                    try std.testing.expectEqual(@as(usize, 1), definitions.len);
+                    try std.testing.expectEqualStrings("stable", definitions[0].name);
+                    try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "stale-next", .name = "flaky", .arguments = args.value } } });
+                    try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = .{ .id = "hidden", .name = "write", .arguments = args.value } } });
+                    try sink.emit(sink.context, .{ .done = .tool_use });
+                },
+                else => {
+                    try sink.emit(sink.context, .{ .text_delta = "done" });
+                    try sink.emit(sink.context, .{ .done = .stop });
+                },
+            }
+        }
+    };
+    var flaky = Flaky{};
+    const tools = [_]agent.Tool{
+        .{
+            .definition = .{ .name = "stable", .description = "stable", .parameters = .null },
+            .execute = StableTool.exec,
+        },
+        .{
+            .definition = .{ .name = "flaky", .description = "flaky", .parameters = .null },
+            .context = &flaky,
+            .is_available = Flaky.isAvailable,
+            .execute = FlakyTool.exec,
+        },
+    };
+    var provider = Provider{};
+    var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider, .run_fn = Provider.run }, &tools, "/tmp");
+    defer rt.deinit();
+    var events = Events{};
+    try rt.prompt("go", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 1), flaky.runs);
+    try std.testing.expectEqual(@as(usize, 3), provider.turn);
+    try std.testing.expectEqualStrings("crashed", rt.messages.items[2].content[0].text);
+    try std.testing.expectEqualStrings("Tool failed: PluginUnavailable", rt.messages.items[3].content[0].text);
+    try std.testing.expect(rt.messages.items[3].is_error);
+    try std.testing.expectEqualStrings("Tool failed: PluginUnavailable", rt.messages.items[5].content[0].text);
+    try std.testing.expectEqualStrings("Unknown tool: write", rt.messages.items[6].content[0].text);
+    try std.testing.expect(rt.messages.items[6].is_error);
+}

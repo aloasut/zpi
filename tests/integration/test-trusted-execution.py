@@ -619,6 +619,35 @@ rl.on('line', async (line) => {{
     assert (ws / "sub-env.txt").read_text() == "ABSENT|explicitly-allowed-value"
     assert tcp_probe.connections == 0, f"Unexpected subagent network escape: {tcp_probe.connections} connections"
 
+    # 7. Extension-wrapped tools must propagate workspace boundary errors: in
+    # unattended mode a boundary violation inside a wrapped builtin fail-stops
+    # the turn instead of becoming an ordinary tool error that keeps going.
+    ext_ua_audit = root / "p23-ext-unattended-audit.jsonl"
+    ext_ua_outside = outside / "ext-unattended-escape.txt"
+    server.plans["unattended-ext-write-outside"] = [
+        ("write", {"path": str(ext_ua_outside), "content": "pwn"}),
+        ("write", {"path": "ext-unattended-after.txt", "content": "after"}),
+    ]
+    ext_ua_args = [
+        "--print", "--no-session", "--cwd", str(ws),
+        "--provider", "openai", "--model", "fixture-model", "--no-proxy",
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--api-key", "sk-cli-secret",
+        "--unattended", "--security=compatibility", "--audit-log", str(ext_ua_audit),
+        "--tools", "write,ts_probe",
+        "--pi-sdk", str(ts_sdk), "--extension-host", str(ts_host), "-e", str(ts_ext),
+        "unattended-ext-write-outside",
+    ]
+    ext_ua_req_before = len(server.requests)
+    ext_ua_res = run_zpi(binary, ext_ua_args, ws, env, timeout=30)
+    assert ext_ua_res.returncode != 0, (ext_ua_res.stdout, ext_ua_res.stderr)
+    assert "PathOutsideWorkspace" in ext_ua_res.stderr, ext_ua_res.stderr
+    assert not ext_ua_outside.exists()
+    assert not (ws / "ext-unattended-after.txt").exists()
+    assert len(server.requests) - ext_ua_req_before == 1, len(server.requests) - ext_ua_req_before
+    ext_ua_records = [json.loads(line) for line in ext_ua_audit.read_text().splitlines() if line.strip()]
+    assert any(r["capability"] == "filesystem.write" and r["outcome"] == "denied" for r in ext_ua_records), ext_ua_records
+    assert not any(r["outcome"] == "failed" for r in ext_ua_records), ext_ua_records
+
     print("  [ok] Phases 2-3: OS sandbox + env allowlist + escape regressions (writes, network, children, symlinks, MCP, TypeScript)")
 
 
@@ -949,6 +978,200 @@ def check_phase4_unattended_fail_stop(binary, server, root, ws, env):
     ], unattended_ws, env)
     assert r_fa2.returncode == 0, (r_fa2.stdout, r_fa2.stderr)
     assert fa_no_audit_file.read_text() == "no-audit"
+
+    # 6. Unattended subagent escalation uses the same auto-deny/audit fail-stop
+    # policy as the parent instead of returning a retryable tool error.
+    sub_esc_audit = root / "p4-subagent-esc-audit.jsonl"
+    sub_esc_marker = unattended_ws / "subagent-escalation-ran.txt"
+    server.plans["unattended-subagent-esc-parent"] = [
+        ("subagent", {"name": "esc-child", "task": "unattended-subagent-esc-child"}),
+    ]
+    server.plans["unattended-subagent-esc-child"] = [
+        ("bash", {"command": f"touch '{sub_esc_marker}'", "unsandboxed": True}),
+    ]
+    sub_esc_req_before = len(server.requests)
+    r_sub_esc = run_zpi(binary, base + [
+        "--unattended", "--security=compatibility", "--audit-log", str(sub_esc_audit),
+        "--tools", "bash,subagent", "unattended-subagent-esc-parent",
+    ], unattended_ws, env)
+    assert r_sub_esc.returncode != 0, (r_sub_esc.stdout, r_sub_esc.stderr)
+    assert "CapabilityDenied" in r_sub_esc.stderr, r_sub_esc.stderr
+    assert not sub_esc_marker.exists()
+    assert len(server.requests) - sub_esc_req_before == 2, len(server.requests) - sub_esc_req_before
+    sub_esc_records = [json.loads(line) for line in sub_esc_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["decision"] == "deny" and r["reason"] == "unattended-escalation-denied"
+        and r["capability"] == "process.exec"
+        for r in sub_esc_records
+    ), sub_esc_records
+
+    # 6b. Unattended background subagent requests run synchronously so their
+    # denial fail-stops the parent turn and no later tool executes; parallel
+    # unattended subagent batches also fail-stop on the first denial.
+    bg_esc_audit = root / "p4-subagent-bg-esc-audit.jsonl"
+    bg_esc_marker = unattended_ws / "subagent-bg-escalation-ran.txt"
+    server.plans["unattended-subagent-bg-parent"] = [
+        ("subagent", {"name": "bg-esc", "task": "unattended-subagent-esc-child", "background": True}),
+        ("write", {"path": "allowed/bg-after.txt", "content": "after"}),
+    ]
+    server.plans["unattended-subagent-esc-child"] = [
+        ("bash", {"command": f"touch '{bg_esc_marker}'", "unsandboxed": True}),
+    ]
+    bg_esc_req_before = len(server.requests)
+    r_bg_esc = run_zpi(binary, base + [
+        "--unattended", "--security=compatibility", "--audit-log", str(bg_esc_audit),
+        "--tools", "bash,subagent,write", "unattended-subagent-bg-parent",
+    ], unattended_ws, env)
+    assert r_bg_esc.returncode != 0, (r_bg_esc.stdout, r_bg_esc.stderr)
+    assert "CapabilityDenied" in r_bg_esc.stderr, r_bg_esc.stderr
+    assert not bg_esc_marker.exists()
+    assert not (allowed_dir / "bg-after.txt").exists()
+    assert len(server.requests) - bg_esc_req_before == 2, len(server.requests) - bg_esc_req_before
+    bg_esc_records = [json.loads(line) for line in bg_esc_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["decision"] == "deny" and r["reason"] == "unattended-escalation-denied"
+        and r["capability"] == "process.exec"
+        for r in bg_esc_records
+    ), bg_esc_records
+
+    par_esc_audit = root / "p4-subagent-par-esc-audit.jsonl"
+    par_esc_marker = unattended_ws / "subagent-par-escalation-ran.txt"
+    server.plans["unattended-subagent-par-parent"] = [
+        ("subagent", {"tasks": [
+            {"name": "par-a", "task": "unattended-subagent-par-child"},
+            {"name": "par-b", "task": "unattended-subagent-par-child"},
+        ]}),
+        ("write", {"path": "allowed/par-after.txt", "content": "after"}),
+    ]
+    server.plans["unattended-subagent-par-child"] = [
+        ("bash", {"command": f"touch '{par_esc_marker}'", "unsandboxed": True}),
+    ]
+    par_esc_req_before = len(server.requests)
+    r_par_esc = run_zpi(binary, base + [
+        "--unattended", "--security=compatibility", "--audit-log", str(par_esc_audit),
+        "--tools", "bash,subagent,write", "unattended-subagent-par-parent",
+    ], unattended_ws, env)
+    assert r_par_esc.returncode != 0, (r_par_esc.stdout, r_par_esc.stderr)
+    assert "CapabilityDenied" in r_par_esc.stderr, r_par_esc.stderr
+    assert not par_esc_marker.exists()
+    assert not (allowed_dir / "par-after.txt").exists()
+    assert len(server.requests) - par_esc_req_before <= 3, len(server.requests) - par_esc_req_before
+    par_esc_records = [json.loads(line) for line in par_esc_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["decision"] == "deny" and r["reason"] == "unattended-escalation-denied"
+        and r["capability"] == "process.exec"
+        for r in par_esc_records
+    ), par_esc_records
+
+    # 6c. Non-unattended secure code_exec must block when the preToolUse gate
+    # throws instead of swallowing the error and executing the bridged tool;
+    # unattended still fail-stops on the same gate denial.
+    gate_ws = root / "p4-gate-ws"
+    gate_ws.mkdir()
+    (gate_ws / "note.txt").write_text("gate-secret-value\n")
+    gate_agent = root / "p4-gate-agent"
+    gate_agent.mkdir()
+    (gate_agent / "settings.json").write_text(json.dumps({"hooks": {"preToolUse": [
+        {"matcher": "read", "command": "touch gate-hook-ran.txt"},
+    ]}}))
+    gate_policy = root / "p4-gate-policy.json"
+    write_private_policy(gate_policy, [
+        {"capability": "process.exec", "effect": "allow", "target": {"kind": "command", "value": "code_exec", "match": "exact"}},
+        {"capability": "filesystem.read", "effect": "allow", "target": {"kind": "path", "value": str(gate_ws), "match": "subtree"}},
+        {"capability": "filesystem.write", "effect": "allow", "target": {"kind": "path", "value": str(gate_ws), "match": "subtree"}},
+    ])
+    gate_script = (
+        "import zpi\n"
+        "try:\n"
+        "    out = zpi.call('read', path='note.txt')\n"
+        "    print('UNEXPECTED_READ:' + str(out))\n"
+        "except Exception as exc:\n"
+        "    print('blocked:' + str(exc))\n"
+    )
+    gate_env = dict(env, PI_CODING_AGENT_DIR=str(gate_agent))
+    gate_common = [
+        "--print", "--no-session", "--cwd", str(gate_ws),
+        "--provider", "openai", "--model", "fixture-model", "--no-proxy",
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--api-key", "sk-cli-secret",
+        "--security=secure", "--security-policy", str(gate_policy),
+    ]
+    server.plans["secure-code-gate-deny"] = [
+        ("code_exec", {"language": "python", "code": gate_script}),
+    ]
+    gate_audit = root / "p4-gate-secure-audit.jsonl"
+    r_gate = run_zpi(binary, gate_common + [
+        "--audit-log", str(gate_audit), "--tools", "code_exec,read", "secure-code-gate-deny",
+    ], gate_ws, gate_env)
+    assert r_gate.returncode == 0, (r_gate.stdout, r_gate.stderr)
+    assert "blocked:" in r_gate.stdout and "UNEXPECTED_READ" not in r_gate.stdout, r_gate.stdout
+    assert "gate-secret-value" not in r_gate.stdout, r_gate.stdout
+    assert not (gate_ws / "gate-hook-ran.txt").exists()
+    gate_records = [json.loads(line) for line in gate_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["event"] == "operation" and r["outcome"] == "denied" and r["capability"] == "filesystem.read"
+        for r in gate_records
+    ), gate_records
+
+    gate_ua_audit = root / "p4-gate-unattended-audit.jsonl"
+    server.plans["unattended-code-gate-deny"] = [
+        ("code_exec", {"language": "python", "code": gate_script}),
+        ("write", {"path": "gate-after.txt", "content": "after"}),
+    ]
+    gate_req_before = len(server.requests)
+    r_gate_u = run_zpi(binary, gate_common + [
+        "--unattended", "--audit-log", str(gate_ua_audit),
+        "--tools", "code_exec,read,write", "unattended-code-gate-deny",
+    ], gate_ws, gate_env)
+    assert r_gate_u.returncode != 0, (r_gate_u.stdout, r_gate_u.stderr)
+    assert "CapabilityDenied" in r_gate_u.stderr, r_gate_u.stderr
+    assert "gate-secret-value" not in r_gate_u.stdout, r_gate_u.stdout
+    assert not (gate_ws / "gate-hook-ran.txt").exists()
+    assert not (gate_ws / "gate-after.txt").exists()
+    assert len(server.requests) - gate_req_before == 1, len(server.requests) - gate_req_before
+    gate_ua_records = [json.loads(line) for line in gate_ua_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["event"] == "operation" and r["outcome"] == "denied" and r["capability"] == "filesystem.read"
+        for r in gate_ua_records
+    ), gate_ua_records
+
+    # 7. Shell hook authorization denials in secure unattended mode fail-stop
+    # instead of being swallowed as blocked/ignored hook errors.
+    (unattended_ws / "note.txt").write_text("hook note\n")
+    hook_policy = root / "p4-hook-policy.json"
+    write_private_policy(hook_policy, [{"capability": "filesystem.read", "effect": "allow"}])
+    hook_agent = root / "p4-hook-agent"
+    hook_agent.mkdir(exist_ok=True)
+    hook_cases = [
+        ("pre", {"hooks": {"preToolUse": [{"matcher": "read", "command": "touch hook-pre-ran.txt"}]}},
+         "p4-hook-pre", [("read", {"path": "note.txt"})]),
+        ("post", {"hooks": {"postToolUse": [{"matcher": "read", "command": "touch hook-post-ran.txt"}]}},
+         "p4-hook-post", [("read", {"path": "note.txt"})]),
+        ("stop-validate", {"hooks": {"stop": [{"command": "touch hook-stop-validate-ran.txt", "validate": True}]}},
+         "p4-hook-stop-validate", []),
+        ("stop", {"hooks": {"stop": [{"command": "touch hook-stop-ran.txt"}]}},
+         "p4-hook-stop", []),
+    ]
+    for name, hook_settings, prompt, plan in hook_cases:
+        (hook_agent / "settings.json").write_text(json.dumps(hook_settings))
+        server.plans[prompt] = plan
+        hook_audit = root / f"p4-hook-{name}-audit.jsonl"
+        hook_env = dict(env)
+        hook_env["PI_CODING_AGENT_DIR"] = str(hook_agent)
+        hook_req_before = len(server.requests)
+        r_hook = run_zpi(binary, base + [
+            "--unattended", "--security=secure", "--security-policy", str(hook_policy),
+            "--audit-log", str(hook_audit), "--tools", "read", prompt,
+        ], unattended_ws, hook_env)
+        assert r_hook.returncode != 0, (name, r_hook.stdout, r_hook.stderr)
+        assert "CapabilityDenied" in r_hook.stderr, (name, r_hook.stderr)
+        assert len(server.requests) - hook_req_before == 1, (name, len(server.requests) - hook_req_before)
+        assert not (unattended_ws / f"hook-{name}-ran.txt").exists(), name
+        hook_records = [json.loads(line) for line in hook_audit.read_text().splitlines() if line.strip()]
+        assert any(
+            r["event"] == "authorization" and r["capability"] == "process.exec" and r["decision"] == "deny"
+            for r in hook_records
+        ), (name, hook_records)
+
     print("  [ok] Phase 4: explicit-policy unattended execution with audit and fail-stop")
 
 

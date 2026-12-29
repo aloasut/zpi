@@ -117,11 +117,19 @@ pub const ToolSet = struct {
         self.runtime_ctx.request_path_access = cb;
     }
 
+    /// Register the escalation route consulted when a tool requests
+    /// `unsandboxed: true`: an interactive approval channel normally, or an
+    /// auto-deny callback in unattended sessions to fail-stop through
+    /// `CapabilityDenied`.
     pub fn setUnsandboxedBashCallback(self: *ToolSet, ctx: ?*anyopaque, cb: ?UnsandboxedBashCallback) void {
         self.runtime_ctx.unsandboxed_bash_ctx = ctx;
         self.runtime_ctx.request_unsandboxed_bash = cb;
     }
 
+    /// Whether interactive one-shot unsandboxed escalation is offered to the
+    /// model (hint text and approval path). Independent of callback routing:
+    /// unattended sessions keep the auto-deny callback registered for
+    /// fail-stop while reporting escalation as unavailable.
     pub fn setUnsandboxedEscalationAllowed(self: *ToolSet, allowed: bool) void {
         self.runtime_ctx.allow_unsandboxed_escalation = allowed;
     }
@@ -607,6 +615,13 @@ fn optionalBool(args: std.json.Value, key: []const u8, default: bool) !bool {
     return val.bool;
 }
 
+pub fn sandboxBlockedHint(interactive_escalation: bool) []const u8 {
+    return if (interactive_escalation)
+        "\n[Sandbox hint: this command appears blocked by the OS sandbox. For extra directories, call a file tool on the target path or ask the user to run `/sandbox allow <read|write> <dir> --save`. If the command genuinely requires running outside the sandbox, retry `bash` with `unsandboxed: true` (triggers one-shot user confirmation), or ask the user to run `!<command>` (e.g. `!sudo ...`) directly in their terminal.]"
+    else
+        "\n[Sandbox hint: this command appears blocked by the OS sandbox. One-shot unsandboxed execution is unavailable in this session; do not retry `bash` with `unsandboxed: true`. Explain the sandbox restriction and ask the user to adjust sandbox permissions or run the command directly.]";
+}
+
 fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     const rt: ?*RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
     const temp_dir = if (rt) |r| r.temp_dir else platform_env.defaultTempDir();
@@ -621,7 +636,9 @@ fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     if (std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
     if (ctx.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
     if (want_unsandboxed and sb.isConfined()) {
-        const cb = if (rt) |r| (if (r.allow_unsandboxed_escalation) r.request_unsandboxed_bash else null) else null;
+        // Route any registered callback even when interactive escalation is
+        // disallowed so unattended auto-deny fail-stops instead of degrading.
+        const cb = if (rt) |r| r.request_unsandboxed_bash else null;
         if (cb == null) {
             return .{
                 .text = try ctx.allocator.dupe(u8, "Unsandboxed execution is unavailable in this session (non-interactive, strict/secure sandbox, or no approval channel). Do not retry with `unsandboxed: true`; explain the restriction to the user or ask them to adjust sandbox settings."),
@@ -1093,17 +1110,14 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
         acc.tail.deinit(ctx.allocator);
     }
 
-    const has_unsandboxed_cb = if (rt) |r| r.allow_unsandboxed_escalation and r.request_unsandboxed_bash != null else false;
+    const interactive_escalation = if (rt) |r| r.allow_unsandboxed_escalation and r.request_unsandboxed_bash != null else false;
     const sandbox_hint = if (!waited.success() and sb.isConfined() and
         (std.mem.indexOf(u8, text_out, "Operation not permitted") != null or
             std.mem.indexOf(u8, text_out, "Read-only file system") != null or
             std.mem.indexOf(u8, text_out, "effective uid is not 0") != null or
             std.mem.indexOf(u8, text_out, "no new privileges") != null or
             std.mem.indexOf(u8, text_out, "sudo:") != null))
-        if (has_unsandboxed_cb)
-            "\n[Sandbox hint: this command appears blocked by the OS sandbox. For extra directories, call a file tool on the target path or ask the user to run `/sandbox allow <read|write> <dir> --save`. If the command genuinely requires running outside the sandbox, retry `bash` with `unsandboxed: true` (triggers one-shot user confirmation), or ask the user to run `!<command>` (e.g. `!sudo ...`) directly in their terminal.]"
-        else
-            "\n[Sandbox hint: this command appears blocked by the OS sandbox. One-shot unsandboxed execution is unavailable in this session; do not retry `bash` with `unsandboxed: true`. Explain the sandbox restriction and ask the user to adjust sandbox permissions or run the command directly.]"
+        sandboxBlockedHint(interactive_escalation)
     else
         "";
 

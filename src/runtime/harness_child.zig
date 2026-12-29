@@ -113,6 +113,7 @@ pub fn runChild(
         .sandbox = child_sandbox,
     });
     defer tools.deinit();
+    self.configureSubagentToolSet(&tools);
     var enabled: std.ArrayList(agent.Tool) = .empty;
     defer enabled.deinit(ctx.allocator);
     const tool_filter = request.toolFilter();

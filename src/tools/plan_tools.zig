@@ -375,7 +375,9 @@ test "TodoStore footer summary truncates CJK labels on valid UTF-8 boundaries" {
 }
 
 test "exit_plan tool reports unavailable, rejected, and approved outcomes" {
-    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var ctx: ExitPlanContext = .{};
     const tool = try makeExitPlanTool(a, &ctx);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"plan\":\"1. edit note.txt\"}", .{});

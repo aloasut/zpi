@@ -214,6 +214,7 @@ fn hintFor(err: anyerror) ?[]const u8 {
         .{ "MissingCredentialEnvironment", "set the environment variable named by the models.json credential reference" },
         .{ "MissingProviderCredential", "run `zpi init`, `zpi auth login <provider>`, or `zpi auth set <provider> --stdin`" },
         .{ "InvalidModelsConfig", "models.json must use the supported JSON-with-comments subset" },
+        .{ "InvalidBaseUrl", "provider base URLs must be http(s) URLs without query or fragment" },
         .{ "InvalidModelsEnvJson", "ZPI_MODELS_JSON must be a JSON object with a providers map using the models.json schema" },
         .{ "ModelsEnvJsonTooLarge", "ZPI_MODELS_JSON must be at most 4 MiB" },
         .{ "InvalidModelsUtf8", "models.json must be UTF-8 text" },

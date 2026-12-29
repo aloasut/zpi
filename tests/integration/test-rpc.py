@@ -54,6 +54,10 @@ class Provider(BaseHTTPRequestHandler):
             send_sse([{"choices": [{"index": 0, "delta": {"content": f"steered:{prompt}"}, "finish_reason": "stop"}]}])
             return
 
+        if isinstance(prompt, str) and ("steer_mcp" in prompt or "EXPANDED_STEER_PROMPT" in prompt):
+            send_sse([{"choices": [{"index": 0, "delta": {"content": "steered mcp prompt ok"}, "finish_reason": "stop"}]}])
+            return
+
         # Multimodal image prompt.
         if isinstance(prompt, list):
             has_img = any(
@@ -738,6 +742,100 @@ def check_v11_security_approval_roundtrip(binary, env, root, server):
         assert reply["success"] and reply["data"]["capabilities"]["approval"] is False and reply["data"]["capabilities"]["unattended"] is True, reply
 
 
+def check_plan_steering_mcp_prompt_restriction(binary, env, root, server):
+    script = root / "steer_mcp.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    try:\n"
+        "        msg = json.loads(line)\n"
+        "    except Exception:\n"
+        "        continue\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-11-25','capabilities':{'tools':{},'prompts':{}},'serverInfo':{'name':'steer_mcp','version':'1.0'}}}\n"
+        "    elif m == 'prompts/list':\n"
+        "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'prompts':[{'name':'summarize','description':'Summarize topic','arguments':[{'name':'topic','required':True}]}]}}\n"
+        "    elif m == 'prompts/get':\n"
+        "        args = msg.get('params', {}).get('arguments', {})\n"
+        "        topic = args.get('topic', '')\n"
+        "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'description':'expanded','messages':[{'role':'user','content':{'type':'text','text':'EXPANDED_STEER_PROMPT:' + str(topic)}}]}}\n"
+        "    elif m == 'tools/list':\n"
+        "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[]}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps(out) + '\\n'); sys.stdout.flush()\n"
+    )
+    models_file = root / "steer-models.json"
+    models_file.write_text(json.dumps({
+        "providers": {
+            "local-rpc": {
+                "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                "apiKey": "fixture",
+                "api": "openai-completions",
+                "models": [{"id": "model-a"}],
+            }
+        }
+    }))
+    steer_prompt = "/mcp:steer_mcp:summarize topic=zig"
+    cmd = [
+        str(binary), "--mode", "rpc", "--no-proxy", "--cwd", str(root),
+        "--models-file", str(models_file),
+        "--provider", "local-rpc", "--model", "model-a",
+        "--tools", "read",
+        "--session", str(root / "steer-plan.jsonl"),
+        "--mcp-stdio", "steer_mcp", "--", sys.executable, str(script),
+    ]
+    with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, bufsize=0) as process:
+        pending = bytearray()
+        try:
+            send(process, {"id": "init", "type": "initialize", "capabilities": {"turnEvents": True}})
+            assert read_record(process, pending)["success"]
+
+            def steer_turn(plan_mode):
+                send(process, {"id": f"plan-{plan_mode}", "type": "set_plan_mode", "enabled": plan_mode})
+                plan_resp = read_record(process, pending)
+                assert plan_resp["success"] and plan_resp["data"]["planMode"] is plan_mode, plan_resp
+                server.steer_gate.clear()
+                before = len(server.requests)
+                send(process, {"id": f"turn-{plan_mode}", "type": "prompt", "message": "v11-steer-start"})
+                started = read_record(process, pending)
+                assert started["success"] and started["data"]["disposition"] == "started", started
+                until(process, pending, lambda r: r.get("event") == {"text_delta": "working"})
+                send(process, {
+                    "id": f"steer-{plan_mode}", "type": "prompt",
+                    "message": steer_prompt, "streamingBehavior": "steer",
+                })
+                steered = read_record(process, pending)
+                assert steered["success"] and steered["data"]["disposition"] == "steered", steered
+                server.steer_gate.set()
+                until(process, pending, lambda r: r["type"] == "agent_settled")
+                return server.requests[before:]
+
+            plan_requests = steer_turn(True)
+            plan_seen = [
+                m.get("content") for req in plan_requests for m in req.get("messages", [])
+                if m.get("role") == "user" and isinstance(m.get("content"), str)
+            ]
+            assert steer_prompt in plan_seen, plan_seen
+            assert not any("EXPANDED_STEER_PROMPT" in str(text) for text in plan_seen), plan_seen
+
+            default_requests = steer_turn(False)
+            default_seen = [
+                m.get("content") for req in default_requests for m in req.get("messages", [])
+                if m.get("role") == "user" and isinstance(m.get("content"), str)
+            ]
+            assert any("EXPANDED_STEER_PROMPT:zig" in str(text) for text in default_seen), default_seen
+            process.stdin.close()
+            assert process.wait(timeout=10) == 0
+        finally:
+            server.steer_gate.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
 def main():
     check_schema_file()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -836,6 +934,7 @@ def main():
             check_persistent_policy(no_session, env, root, server)
             check_v11_protocol_and_session_controls(binary, env, root, server)
             check_v11_security_approval_roundtrip(binary, env, root, server)
+            check_plan_steering_mcp_prompt_restriction(binary, env, root, server)
         finally:
             server.abort_release.set()
             server.steer_gate.set()

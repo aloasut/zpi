@@ -809,8 +809,10 @@ pub const Harness = struct {
         if (self.unattended) {
             // Escalation attempts are routed to the auto-deny policy so they
             // audit and fail-stop instead of returning a retryable tool result.
+            // Interactive escalation is not offered: sandbox hints must not
+            // tell the model to retry with `unsandboxed: true`.
             self.tool_set.setUnsandboxedBashCallback(self, denyUnattendedEscalationErased);
-            self.tool_set.setUnsandboxedEscalationAllowed(true);
+            self.tool_set.setUnsandboxedEscalationAllowed(false);
             self.exit_plan_ctx.approve_fn = unattendedPlanApprovalErased;
             self.exit_plan_ctx.approve_context = self;
         } else {
@@ -938,13 +940,17 @@ pub const Harness = struct {
         var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (selected) |index| {
             const t = registered_tools[index];
-            const is_exit_plan = std.mem.eql(u8, t.definition.name, "exit_plan");
+            // Restricted modes bypass extension gate/result hooks entirely: the
+            // extension host runs as a child with its own privileges and must not
+            // observe or rewrite plan/read-only tool calls.
+            const native = zpi.extension_tools.unwrapBuiltin(t);
+            const is_exit_plan = native.builtin and std.mem.eql(u8, native.definition.name, "exit_plan");
             if (!is_exit_plan) try default_list.append(a, t);
-            if (isPlanModeSafeTool(t)) {
-                try plan_list.append(a, t);
-                if (!is_exit_plan) try plan_no_exit_list.append(a, t);
+            if (isPlanModeSafeTool(native)) {
+                try plan_list.append(a, native);
+                if (!is_exit_plan) try plan_no_exit_list.append(a, native);
             }
-            if (isReadOnlyModeSafeTool(t)) try read_only_list.append(a, t);
+            if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
         self.enabled_tools = try default_list.toOwnedSlice(a);
         self.base_enabled_tools = self.enabled_tools;
@@ -1714,6 +1720,7 @@ pub const Harness = struct {
     }
 
     pub fn runPluginCommand(self: *Harness, a: std.mem.Allocator, name: []const u8, args: []const u8, cancel: ?zpi.model.Cancel, progress: ?plugins.Worker.Progress) !agent.ToolResult {
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         for (self.plugin_commands.items) |command| {
             if (!std.mem.eql(u8, command.name, name)) continue;
             if (command.worker.faulted) return error.PluginUnavailable;
@@ -2012,27 +2019,31 @@ pub const Harness = struct {
         });
     }
 
+    pub fn listModelsFor(self: *Harness, selection: Selection, thinking: zpi.model.ThinkingLevel, include_all_builtin: bool) !ModelList {
+        var list_arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer list_arena.deinit();
+        const choices = try config.listModelsFiltered(list_arena.allocator(), self.io, self.environ, self.models_file, .{
+            .hide_builtin_models = self.settings.hide_builtin_models,
+            .include_all_builtin = include_all_builtin,
+            .active_provider = selection.provider,
+            .active_model = selection.model,
+        });
+        return .{
+            .active_provider = selection.provider,
+            .active_model = selection.model,
+            .active_api = selection.api,
+            .thinking_level = thinking,
+            .choices = choices,
+            .arena = list_arena,
+        };
+    }
+
     pub fn switchModel(self: *Harness, arg: []const u8) !SwitchModelResult {
         self.model_mutex.lockUncancelable(self.io);
         defer self.model_mutex.unlock(self.io);
         const list_all = std.mem.eql(u8, arg, "--all");
         if (arg.len == 0 or list_all or std.mem.eql(u8, arg, "--list")) {
-            var list_arena = std.heap.ArenaAllocator.init(self.gpa);
-            errdefer list_arena.deinit();
-            const choices = try config.listModelsFiltered(list_arena.allocator(), self.io, self.environ, self.models_file, .{
-                .hide_builtin_models = self.settings.hide_builtin_models,
-                .include_all_builtin = list_all,
-                .active_provider = self.selection.provider,
-                .active_model = self.selection.model,
-            });
-            return .{ .listed = .{
-                .active_provider = self.selection.provider,
-                .active_model = self.selection.model,
-                .active_api = self.selection.api,
-                .thinking_level = self.thinking_level,
-                .choices = choices,
-                .arena = list_arena,
-            } };
+            return .{ .listed = try self.listModelsFor(self.selection, self.thinking_level, list_all) };
         }
         const a = self.arena.allocator();
         const next_selection = try config.load(a, self.io, self.environ, .{
@@ -2109,13 +2120,75 @@ pub const Harness = struct {
         return try recent_session.list(allocator, self.io, directory, self.cwd, 50);
     }
 
-    pub fn newSession(self: *Harness) !StatusSummary {
+    /// A fully staged fresh session. All fallible work (store creation,
+    /// runtime construction, history copy, and skills) completes here; the
+    /// caller may materialize the file and swap state only when ready.
+    pub const PreparedNewSession = struct {
+        h: *Harness,
+        reuse_current: bool = false,
+        has_objects: bool = false,
+        committed: bool = false,
+        next_store: zpi.session.Store = undefined,
+        staged: agent.Agent = undefined,
+
+        pub fn deinit(self: *PreparedNewSession) void {
+            if (self.committed or !self.has_objects) return;
+            self.staged.deinit();
+            self.next_store.deinit();
+            self.has_objects = false;
+        }
+
+        pub fn filePath(self: *const PreparedNewSession) ?[]const u8 {
+            return if (self.reuse_current) self.h.store.file_path else self.next_store.file_path;
+        }
+
+        pub fn materialize(self: *PreparedNewSession) !void {
+            if (self.reuse_current) return self.h.store.ensureMaterialized();
+            try self.next_store.ensureMaterialized();
+        }
+
+        pub fn commit(self: *PreparedNewSession) StatusSummary {
+            const h = self.h;
+            self.committed = true;
+            if (self.reuse_current) {
+                h.expireSessionGrants();
+                h.todo_store.clear(h.io, h.gpa);
+                return h.statusSummary();
+            }
+            h.runtime.deinit();
+            h.store.deinit();
+            h.store = self.next_store;
+            h.runtime = self.staged;
+            self.has_objects = false;
+            h.expireSessionGrants();
+            h.usage_anchor = null;
+            h.context_store.clear();
+            h.todo_store.clear(h.io, h.gpa);
+            h.steering_mutex.lockUncancelable(h.io);
+            for (h.steering_queue.items) |item| h.gpa.free(item.text);
+            h.steering_queue.clearRetainingCapacity();
+            h.steering_mutex.unlock(h.io);
+            h.replacePluginScope("new");
+            h.goal_mutex.lockUncancelable(h.io);
+            h.goal_record.deinit(h.gpa);
+            h.goal_mutex.unlock(h.io);
+            h.checkpoint_mutex.lockUncancelable(h.io);
+            h.checkpoints.clear(h.gpa);
+            h.checkpoint_mutex.unlock(h.io);
+            h.subagent_usage_mutex.lockUncancelable(h.io);
+            h.subagent_summary = .{};
+            h.compaction_summary = .{};
+            h.session_generation +%= 1;
+            h.subagent_usage_mutex.unlock(h.io);
+            return h.statusSummary();
+        }
+    };
+
+    pub fn prepareNewSession(self: *Harness) !PreparedNewSession {
         if (self.runtime.running) return error.AgentBusy;
         // A deferred plugin session may already have in-memory system entries.
         if (self.store.pending_create and (self.plugin_count > 0 or self.store.entries.items.len == 0)) {
-            self.expireSessionGrants();
-            self.todo_store.clear(self.io, self.gpa);
-            return self.statusSummary();
+            return .{ .h = self, .reuse_current = true };
         }
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -2156,38 +2229,170 @@ pub const Harness = struct {
         if (staged.messages.items.len == 0) try staged.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
         for (staged.messages.items) |message| _ = try next.appendMessage(message);
         try self.attachSkills(&staged);
-        self.runtime.deinit();
-        self.store.deinit();
-        self.store = next;
-        self.runtime = staged;
-        self.expireSessionGrants();
-        self.usage_anchor = null;
-        self.context_store.clear();
-        self.todo_store.clear(self.io, self.gpa);
-        self.steering_mutex.lockUncancelable(self.io);
-        for (self.steering_queue.items) |item| self.gpa.free(item.text);
-        self.steering_queue.clearRetainingCapacity();
-        self.steering_mutex.unlock(self.io);
-        self.replacePluginScope("new");
-        self.goal_mutex.lockUncancelable(self.io);
-        self.goal_record.deinit(self.gpa);
-        self.goal_mutex.unlock(self.io);
-        self.checkpoint_mutex.lockUncancelable(self.io);
-        self.checkpoints.clear(self.gpa);
-        self.checkpoint_mutex.unlock(self.io);
-        self.subagent_usage_mutex.lockUncancelable(self.io);
-        self.subagent_summary = .{};
-        self.compaction_summary = .{};
-        self.session_generation +%= 1;
-        self.subagent_usage_mutex.unlock(self.io);
-        return self.statusSummary();
+        return .{ .h = self, .has_objects = true, .next_store = next, .staged = staged };
     }
 
-    pub fn resumeSession(self: *Harness, path_input: []const u8) !StatusSummary {
-        return self.resumeSessionForWorkspace(path_input, null);
+    pub fn newSession(self: *Harness) !StatusSummary {
+        var prepared = try self.prepareNewSession();
+        defer prepared.deinit();
+        return prepared.commit();
     }
 
-    pub fn resumeSessionForWorkspace(self: *Harness, path_input: []const u8, cwd: ?[]const u8) !StatusSummary {
+    const ReconcileStage = struct {
+        messages: *std.ArrayList(zpi.model.Message),
+        allocator: std.mem.Allocator,
+
+        fn emit(context: *anyopaque, event: agent.Event) anyerror!void {
+            if (event != .message_appended) return;
+            const self: *ReconcileStage = @ptrCast(@alignCast(context));
+            try self.messages.append(self.allocator, event.message_appended);
+        }
+    };
+
+    pub const CommitResult = struct {
+        status: StatusSummary,
+        replay: ?[]zpi.session.EntryView = null,
+    };
+
+    /// A fully staged session resume. All fallible work (store parse, model
+    /// selection, runtime construction, history load, skills, and history
+    /// reconciliation) completes here without touching the active session;
+    /// `commit` swaps state only after every step has succeeded.
+    pub const PreparedResume = struct {
+        h: *Harness,
+        active: bool = false,
+        has_objects: bool = false,
+        committed: bool = false,
+        next_store: zpi.session.Store = undefined,
+        staged: agent.Agent = undefined,
+        selection: Selection = .{},
+        thinking_level: zpi.model.ThinkingLevel = .off,
+        explicit_thinking: bool = false,
+        compaction_settings: zpi.compaction.Settings = .{},
+        saved: bool = false,
+        persist_system: bool = false,
+        reconciled: std.ArrayList(zpi.model.Message) = .empty,
+
+        const TailBackup = struct {
+            start: u64,
+            original_len: u64,
+            tail: []u8,
+        };
+
+        pub fn deinit(self: *PreparedResume) void {
+            self.reconciled.deinit(self.h.gpa);
+            if (self.committed or !self.has_objects) return;
+            self.staged.deinit();
+            self.next_store.deinit();
+            self.has_objects = false;
+        }
+
+        fn restoreTail(self: *PreparedResume, backup: TailBackup) !void {
+            const file = self.next_store.file orelse return error.SessionRollbackFailed;
+            file.setLength(self.h.io, backup.original_len) catch return error.SessionRollbackFailed;
+            if (backup.tail.len > 0) file.writePositionalAll(self.h.io, backup.tail, backup.start) catch return error.SessionRollbackFailed;
+            file.sync(self.h.io) catch return error.SessionRollbackFailed;
+        }
+
+        fn rollbackRepair(self: *PreparedResume, backup: ?TailBackup, start_offset: u64) !void {
+            if (backup) |b| return self.restoreTail(b);
+            const file = self.next_store.file orelse return error.SessionRollbackFailed;
+            file.setLength(self.h.io, start_offset) catch return error.SessionRollbackFailed;
+            file.sync(self.h.io) catch return error.SessionRollbackFailed;
+        }
+
+        pub fn commit(self: *PreparedResume) !StatusSummary {
+            return (try self.commitWithReplay(null)).status;
+        }
+
+        /// Swap in the prepared session. When `replay_allocator` is supplied,
+        /// the active branch replay list is built before the swap so a failed
+        /// allocation restores the target file and leaves the old session active.
+        pub fn commitWithReplay(self: *PreparedResume, replay_allocator: ?std.mem.Allocator) !CommitResult {
+            const h = self.h;
+            if (self.active) {
+                const replay = if (replay_allocator) |alloc| try h.store.activePath(alloc) else null;
+                self.committed = true;
+                return .{ .status = h.statusSummary(), .replay = replay };
+            }
+            const backup: ?TailBackup = blk: {
+                if (!self.next_store.defer_truncate) break :blk null;
+                const file = self.next_store.file orelse return error.SessionWriteFailed;
+                const original_len = try file.length(h.io);
+                const start = self.next_store.write_offset;
+                if (original_len < start) return error.SessionChanged;
+                const tail_len: usize = @intCast(original_len - start);
+                const tail = try h.gpa.alloc(u8, tail_len);
+                const read = file.readPositionalAll(h.io, tail, start) catch |err| {
+                    h.gpa.free(tail);
+                    return err;
+                };
+                if (read != tail_len) {
+                    h.gpa.free(tail);
+                    return error.SessionChanged;
+                }
+                break :blk .{ .start = start, .original_len = original_len, .tail = tail };
+            };
+            defer if (backup) |b| h.gpa.free(b.tail);
+            // Persist history repairs only after every validation succeeded;
+            // a write or replay-preparation failure restores the original file
+            // bytes (including any torn tail) and leaves the active session untouched.
+            try self.next_store.flushTail();
+            const start_offset = self.next_store.write_offset;
+            const persist_failed: ?anyerror = blk: {
+                if (self.persist_system) {
+                    _ = self.next_store.appendMessage(self.staged.messages.items[0]) catch |err| break :blk err;
+                }
+                for (self.reconciled.items) |message| {
+                    _ = self.next_store.appendMessage(message) catch |err| break :blk err;
+                }
+                break :blk null;
+            };
+            if (persist_failed) |err| {
+                try self.rollbackRepair(backup, start_offset);
+                return err;
+            }
+            var replay: ?[]zpi.session.EntryView = null;
+            if (replay_allocator) |alloc| {
+                replay = self.next_store.activePath(alloc) catch |err| {
+                    try self.rollbackRepair(backup, start_offset);
+                    return err;
+                };
+            }
+            self.committed = true;
+            h.runtime.deinit();
+            h.store.deinit();
+            h.store = self.next_store;
+            h.runtime = self.staged;
+            self.has_objects = false;
+            if (self.saved) {
+                h.model_mutex.lockUncancelable(h.io);
+                h.selection = self.selection;
+                h.thinking_level = self.thinking_level;
+                h.explicit_thinking = self.explicit_thinking;
+                h.compaction_settings = self.compaction_settings;
+                h.syncClients();
+                h.model_mutex.unlock(h.io);
+            }
+            h.expireSessionGrants();
+            h.usage_anchor = null;
+            h.context_store.clear();
+            h.todo_store.clear(h.io, h.gpa);
+            h.loadPersistedCheckpoints();
+            h.subagent_usage_mutex.lockUncancelable(h.io);
+            h.subagent_summary = .{};
+            h.compaction_summary = .{};
+            h.session_generation +%= 1;
+            h.subagent_usage_mutex.unlock(h.io);
+            h.replacePluginScope("resume");
+            for (self.reconciled.items) |message| {
+                h.emitEvent(.{ .agent = .{ .message_appended = message } }) catch {};
+            }
+            return .{ .status = h.statusSummary(), .replay = replay };
+        }
+    };
+
+    pub fn prepareResumeSessionForWorkspace(self: *Harness, path_input: []const u8, cwd: ?[]const u8) !PreparedResume {
         if (self.runtime.running) return error.AgentBusy;
         if (path_input.len == 0 or std.mem.indexOfScalar(u8, path_input, 0) != null or !std.unicode.utf8ValidateSlice(path_input)) {
             return error.InvalidSessionPath;
@@ -2208,19 +2413,27 @@ pub const Harness = struct {
 
         if (!self.store.pending_create) {
             if (self.store.file_path) |active_path| {
-                if (std.mem.eql(u8, active_path, resolved)) return self.statusSummary();
+                if (std.mem.eql(u8, active_path, resolved)) {
+                    return .{
+                        .h = self,
+                        .active = true,
+                        .selection = self.selection,
+                        .thinking_level = self.thinking_level,
+                        .explicit_thinking = self.explicit_thinking,
+                        .compaction_settings = self.compaction_settings,
+                    };
+                }
             }
         }
 
         var phase_started = perf_trace.now(self.io);
-        var next_store = try zpi.session.Store.openForWorkspace(self.gpa, self.io, resolved, cwd);
+        var next_store = try zpi.session.Store.openForWorkspaceStaged(self.gpa, self.io, resolved, cwd);
+        var store_owned = true;
+        errdefer if (store_owned) next_store.deinit();
         perf_trace.report(self.io, self.trace_perf, "resume.session_open_parse", phase_started);
         phase_started = perf_trace.now(self.io);
-        var installed = false;
-        errdefer if (!installed) next_store.deinit();
 
         const saved = next_store.session_config;
-        phase_started = perf_trace.now(self.io);
         const selection = if (saved) |value| self.loadSavedSelection(value) catch |err| {
             perf_trace.report(self.io, self.trace_perf, "resume.model_selection", phase_started);
             return err;
@@ -2236,8 +2449,9 @@ pub const Harness = struct {
         defer self.gpa.free(projected);
 
         var staged = agent.Agent.init(self.gpa, self.io, self.provider, self.enabled_tools, self.runtime.cwd);
+        var staged_owned = true;
+        errdefer if (staged_owned) staged.deinit();
         staged.timing = self.runtime.timing;
-        errdefer if (!installed) staged.deinit();
         self.configureSecurity(&staged);
         staged.cancel = self.runtime.cancel;
         if (self.max_turns_override) |limit| staged.max_turns = limit;
@@ -2255,44 +2469,46 @@ pub const Harness = struct {
         staged.on_stop_validate = onStopValidateErased;
 
         try loadStoredMessages(&staged, projected);
-        if (staged.messages.items.len == 0) {
+        const persist_system = staged.messages.items.len == 0;
+        if (persist_system) {
             try staged.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
-            _ = try next_store.appendMessage(staged.messages.items[0]);
         }
         try self.attachSkills(&staged);
         perf_trace.report(self.io, self.trace_perf, "resume.restore_runtime", phase_started);
 
         phase_started = perf_trace.now(self.io);
-        self.runtime.deinit();
-        self.store.deinit();
-        self.store = next_store;
-        self.runtime = staged;
-        if (saved) |value| {
-            self.model_mutex.lockUncancelable(self.io);
-            defer self.model_mutex.unlock(self.io);
-            self.selection = selection;
-            self.thinking_level = value.thinking;
-            self.explicit_thinking = value.explicit_thinking;
-            self.compaction_settings = next_compaction;
-            self.syncClients();
-        }
-        perf_trace.report(self.io, self.trace_perf, "resume.replace_runtime", phase_started);
-        phase_started = perf_trace.now(self.io);
-        self.expireSessionGrants();
-        self.usage_anchor = null;
-        self.context_store.clear();
-        self.todo_store.clear(self.io, self.gpa);
-        self.loadPersistedCheckpoints();
-        self.subagent_usage_mutex.lockUncancelable(self.io);
-        self.subagent_summary = .{};
-        self.compaction_summary = .{};
-        self.session_generation +%= 1;
-        self.subagent_usage_mutex.unlock(self.io);
-        installed = true;
-        self.replacePluginScope("resume");
-        try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
+        var reconciled: std.ArrayList(zpi.model.Message) = .empty;
+        errdefer reconciled.deinit(self.gpa);
+        var stage = ReconcileStage{ .messages = &reconciled, .allocator = self.gpa };
+        try staged.reconcile(.{ .context = @ptrCast(&stage), .emit = ReconcileStage.emit });
         perf_trace.report(self.io, self.trace_perf, "resume.plugin_reconcile", phase_started);
-        return self.statusSummary();
+
+        const prepared = PreparedResume{
+            .h = self,
+            .has_objects = true,
+            .next_store = next_store,
+            .staged = staged,
+            .selection = selection,
+            .thinking_level = if (saved) |value| value.thinking else self.thinking_level,
+            .explicit_thinking = if (saved) |value| value.explicit_thinking else self.explicit_thinking,
+            .compaction_settings = next_compaction,
+            .saved = saved != null,
+            .persist_system = persist_system,
+            .reconciled = reconciled,
+        };
+        store_owned = false;
+        staged_owned = false;
+        return prepared;
+    }
+
+    pub fn resumeSession(self: *Harness, path_input: []const u8) !StatusSummary {
+        return self.resumeSessionForWorkspace(path_input, null);
+    }
+
+    pub fn resumeSessionForWorkspace(self: *Harness, path_input: []const u8, cwd: ?[]const u8) !StatusSummary {
+        var prepared = try self.prepareResumeSessionForWorkspace(path_input, cwd);
+        defer prepared.deinit();
+        return try prepared.commit();
     }
 
     pub fn compact(self: *Harness, focus: []const u8) !bool {
@@ -2755,6 +2971,7 @@ pub const Harness = struct {
 
     pub fn executeUserShell(self: *Harness, allocator: std.mem.Allocator, command: []const u8, cancel: ?zpi.model.Cancel) !agent.ToolResult {
         if (command.len == 0 or command.len > 16 * 1024) return error.InvalidCommand;
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const authorization = try self.authorizeTarget(.process_exec, .system, .command, command, null);
         if (!authorization.result.allowed()) return error.CapabilityDenied;
         const tool = for (self.tool_set.tools) |candidate| {
@@ -2812,7 +3029,7 @@ pub const Harness = struct {
 
     pub fn hasSubagentEnabled(self: *const Harness) bool {
         for (self.enabled_tools) |tool| {
-            if (std.mem.eql(u8, tool.definition.name, "subagent")) return true;
+            if (tool.builtin and std.mem.eql(u8, tool.definition.name, "subagent")) return true;
         }
         return false;
     }
@@ -2825,6 +3042,11 @@ pub const Harness = struct {
 
     pub fn runGoal(self: *Harness, spec: goal.Spec, images: []const zpi.model.Image) !SubmitResult {
         if (self.runtime.running) return error.AgentBusy;
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
+        if (self.security_policy.mode == .secure) {
+            const auth = try self.authorizeTarget(.process_exec, .system, .request, null, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+        }
         const started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
 
         self.goal_mutex.lockUncancelable(self.io);
@@ -3116,6 +3338,7 @@ pub const Harness = struct {
             },
             .default => {},
         }
+        if (self.session_mode != .default) return null;
         const rules = self.settings.hooks.pre_tool_use;
         if (rules.len == 0) return null;
         for (rules) |rule| {
@@ -3128,6 +3351,7 @@ pub const Harness = struct {
             }, .{});
             defer tool_ctx.allocator.free(payload);
             const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch |err| {
+                if (isFailStopError(err)) return err;
                 return .{
                     .text = try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook ({s}): {s}", .{ rule.command, @errorName(err) }),
                     .is_error = true,
@@ -3162,6 +3386,9 @@ pub const Harness = struct {
                 }
             }
         }
+        // Plugin and shell hooks may execute host processes; skip them in
+        // read-only/plan modes just like other host-side side effects.
+        if (self.session_mode != .default) return null;
         var feedback: std.ArrayList(u8) = .empty;
         errdefer feedback.deinit(tool_ctx.allocator);
 
@@ -3215,7 +3442,10 @@ pub const Harness = struct {
                 .isError = result.is_error,
             }, .{});
             defer tool_ctx.allocator.free(payload);
-            const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch continue;
+            const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch |err| {
+                if (isFailStopError(err)) return err;
+                continue;
+            };
             defer tool_ctx.allocator.free(res.output);
             const detail = std.mem.trim(u8, res.output, " \t\r\n");
             if (detail.len > 0 or res.exit_code != 0) {
@@ -3290,12 +3520,11 @@ pub const Harness = struct {
                     return err;
                 };
             }
-            const gate: ?agent.ToolResult = beforeToolGateErased(self, tool, tool_ctx, arguments) catch |err| blk: {
-                if (self.unattended and isFailStopError(err)) {
-                    if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .denied) catch {};
-                    return err;
-                }
-                break :blk null;
+            const gate: ?agent.ToolResult = beforeToolGateErased(self, tool, tool_ctx, arguments) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .denied) catch {};
+                if (self.unattended and isFailStopError(err)) return err;
+                return .{ .ok = false, .text = try std.fmt.allocPrint(tool_ctx.allocator, "Tool blocked by gate: {s}", .{@errorName(err)}) };
             };
             if (gate) |blocked| {
                 if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
@@ -3323,7 +3552,7 @@ pub const Harness = struct {
         // Only index off-context when the model actually has a retrieval tool enabled.
         var has_retrieval_tool = false;
         for (self.enabled_tools) |t| {
-            if (std.mem.eql(u8, t.definition.name, "context_search") or std.mem.eql(u8, t.definition.name, "context_read")) {
+            if (t.builtin and (std.mem.eql(u8, t.definition.name, "context_search") or std.mem.eql(u8, t.definition.name, "context_read"))) {
                 has_retrieval_tool = true;
                 break;
             }
@@ -3427,6 +3656,7 @@ pub const Harness = struct {
     /// feedback up to `hooks.max_stop_retries` per top-level prompt.
     fn onStopValidateErased(context: ?*anyopaque, allocator: std.mem.Allocator, attempt: usize) anyerror!?[]u8 {
         const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (self.session_mode != .default) return null;
         const rules = self.settings.hooks.stop;
         if (rules.len == 0) return null;
 
@@ -3473,6 +3703,7 @@ pub const Harness = struct {
 
             const res = self.runShellHookCommand(self.gpa, rule, payload) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (isFailStopError(err)) return err;
                 failed_count += 1;
                 var hdr_buf: [128]u8 = undefined;
                 const hdr = std.fmt.bufPrint(&hdr_buf, "\n- Validator #{d} failed to run ({s})", .{ validator_idx, @errorName(err) }) catch "\n- Validator failed to run";
@@ -3518,6 +3749,7 @@ pub const Harness = struct {
 
     fn onTurnStopErased(context: ?*anyopaque) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (self.session_mode != .default) return;
         if (self.plugin_count > 0 and self.plugin_scope.id.len > 0) {
             var has_tool_calls = false;
             var idx = self.runtime.messages.items.len;
@@ -3548,7 +3780,10 @@ pub const Harness = struct {
                 .cwd = self.cwd,
             }, .{});
             defer self.gpa.free(payload);
-            const res = self.runShellHookCommand(self.gpa, rule, payload) catch continue;
+            const res = self.runShellHookCommand(self.gpa, rule, payload) catch |err| {
+                if (isFailStopError(err)) return err;
+                continue;
+            };
             self.gpa.free(res.output);
         }
     }
@@ -3583,7 +3818,7 @@ pub const Harness = struct {
             .policy_source = .system,
             .reason = "unattended-plan-approved",
         }) catch return error.CapabilityDenied;
-        self.setSessionMode(.default);
+        self.setSessionMode(.default) catch return error.CapabilityDenied;
         return .approved;
     }
 
@@ -3620,6 +3855,14 @@ pub const Harness = struct {
         _ = cancel;
         const self: *Harness = @ptrCast(@alignCast(context));
         return self.denyUnattendedEscalation();
+    }
+
+    /// Subagents have no interactive escalation channel. In unattended mode
+    /// route `unsandboxed: true` attempts to the same auto-deny/audit callback
+    /// as the parent so they fail-stop instead of returning a retryable error.
+    pub fn configureSubagentToolSet(self: *Harness, tools: *zpi.tools.ToolSet) void {
+        tools.setUnsandboxedEscalationAllowed(false);
+        if (self.unattended) tools.setUnsandboxedBashCallback(self, denyUnattendedEscalationErased);
     }
 
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
@@ -3871,6 +4114,7 @@ pub const Harness = struct {
     }
 
     pub fn isPlanModeSafeTool(tool: agent.Tool) bool {
+        if (!tool.builtin or zpi.extension_tools.isWrapped(tool)) return false;
         if (tool.read_only_concurrent) return true;
         const name = tool.definition.name;
         return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user") or std.mem.eql(u8, name, "exit_plan");
@@ -3879,6 +4123,7 @@ pub const Harness = struct {
     /// Read-only session mode: inspection and web lookup tools only. todo,
     /// ask_user, exit_plan, subagent, code_exec, MCP and skill tools are excluded.
     pub fn isReadOnlyModeSafeTool(tool: agent.Tool) bool {
+        if (!tool.builtin or zpi.extension_tools.isWrapped(tool)) return false;
         return tool.read_only_concurrent or std.mem.eql(u8, tool.definition.name, "web_fetch");
     }
 
@@ -3906,7 +4151,11 @@ pub const Harness = struct {
     /// Switch the session mode (default, plan, read-only). Entering read-only
     /// narrows the OS sandbox to read-only when a backend is available, and
     /// leaving restores the previous sandbox mode.
-    pub fn setSessionMode(self: *Harness, mode: SessionMode) void {
+    pub fn setSessionMode(self: *Harness, mode: SessionMode) error{BackgroundTasksActive}!void {
+        // Background shell tasks and async subagents keep the sandbox/toolset
+        // they were started with; refuse narrowing the mode until they finish.
+        if (mode != .default and self.session_mode != mode and self.bgRunningCount() > 0)
+            return error.BackgroundTasksActive;
         if (mode == .read_only and self.session_mode != .read_only) {
             const previous_mode = self.sandbox.mode;
             const previous_full_access = self.full_access;
@@ -3939,8 +4188,8 @@ pub const Harness = struct {
         self.activateToolsForMode();
     }
 
-    pub fn setPlanMode(self: *Harness, enabled: bool) void {
-        self.setSessionMode(if (enabled) .plan else .default);
+    pub fn setPlanMode(self: *Harness, enabled: bool) error{BackgroundTasksActive}!void {
+        return self.setSessionMode(if (enabled) .plan else .default);
     }
 
     pub const SessionMcpSpec = struct {
@@ -3995,9 +4244,8 @@ pub const Harness = struct {
     /// skipped so one broken server does not block the session; cancellation
     /// propagates immediately as `error.Canceled` with all partially started
     /// clients cleaned up. Must be called on the owning harness thread while idle.
-    pub fn setSessionMcpServers(self: *Harness, specs: []const SessionMcpSpec) !void {
-        self.clearSessionMcpServers();
-        if (specs.len == 0) return;
+    fn prepareSessionMcpServersForSandbox(self: *Harness, specs: []const SessionMcpSpec, sandbox: zpi.sandbox.Config) !?PreparedSessionMcp {
+        if (specs.len == 0) return null;
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
@@ -4017,10 +4265,14 @@ pub const Harness = struct {
             if (spec.name.len == 0) continue;
             const server_auth = self.authorizeTarget(.mcp_start, .mcp, .server, spec.name, null) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
+                if (self.unattended) return err;
                 continue;
             };
             if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
-            if (!server_auth.result.allowed()) continue;
+            if (!server_auth.result.allowed()) {
+                if (self.unattended) return error.CapabilityDenied;
+                continue;
+            }
 
             var client: zpi.mcp.Client = undefined;
             switch (spec.transport) {
@@ -4032,10 +4284,14 @@ pub const Harness = struct {
                     const process_auth = self.authorizeTarget(.process_exec, .mcp, .command, spec.argv[0], server_auth.event_id) catch |err| {
                         self.auditOutcome(.failed, server_auth) catch {};
                         if (err == error.Canceled) return error.Canceled;
+                        if (self.unattended) return err;
                         continue;
                     };
                     if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
-                    if (!process_auth.result.allowed()) continue;
+                    if (!process_auth.result.allowed()) {
+                        if (self.unattended) return error.CapabilityDenied;
+                        continue;
+                    }
                     const command = try a.alloc([]const u8, spec.argv.len);
                     for (spec.argv, command) |arg, *dst| dst.* = try a.dupe(u8, arg);
                     const env_entries = try a.alloc(zpi.sandbox.EnvEntry, spec.env.len);
@@ -4050,7 +4306,7 @@ pub const Harness = struct {
                         .argv = command,
                         .cwd = self.cwd,
                         .extra_env = env_entries,
-                        .sandbox = self.sandbox,
+                        .sandbox = sandbox,
                         .cancel = self.session_mcp_cancel,
                     }) catch |err| {
                         self.auditOutcome(.failed, process_auth) catch {};
@@ -4068,10 +4324,14 @@ pub const Harness = struct {
                     const net_auth = self.authorizeTarget(.network_connect, .mcp, .url, spec.url, server_auth.event_id) catch |err| {
                         self.auditOutcome(.failed, server_auth) catch {};
                         if (err == error.Canceled) return error.Canceled;
+                        if (self.unattended) return err;
                         continue;
                     };
                     if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
-                    if (!net_auth.result.allowed()) continue;
+                    if (!net_auth.result.allowed()) {
+                        if (self.unattended) return error.CapabilityDenied;
+                        continue;
+                    }
                     const url_copy = try a.dupe(u8, spec.url);
                     const hdrs = try a.alloc(std.http.Header, spec.headers.len);
                     for (spec.headers, hdrs) |h, *dst| {
@@ -4132,7 +4392,7 @@ pub const Harness = struct {
 
         if (started == 0) {
             arena.deinit();
-            return;
+            return null;
         }
 
         // Apply the harness's original tool selection (--no-tools, --tools, --exclude-tools)
@@ -4151,30 +4411,87 @@ pub const Harness = struct {
         var plan_no_exit_list: std.ArrayList(agent.Tool) = .empty;
         var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (all_tools_mut) |t| {
-            const is_exit_plan = std.mem.eql(u8, t.definition.name, "exit_plan");
-            if (isPlanModeSafeTool(t)) {
-                try plan_list.append(a, t);
-                if (!is_exit_plan) try plan_no_exit_list.append(a, t);
+            const native = zpi.extension_tools.unwrapBuiltin(t);
+            const is_exit_plan = native.builtin and std.mem.eql(u8, native.definition.name, "exit_plan");
+            if (isPlanModeSafeTool(native)) {
+                try plan_list.append(a, native);
+                if (!is_exit_plan) try plan_no_exit_list.append(a, native);
             }
-            if (isReadOnlyModeSafeTool(t)) try read_only_list.append(a, t);
+            if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
         // all_tools_mut starts from base_enabled_tools, which omits exit_plan.
         for (self.base_plan_tools_slice) |t| {
-            if (std.mem.eql(u8, t.definition.name, "exit_plan")) try plan_list.append(a, t);
+            if (t.builtin and std.mem.eql(u8, t.definition.name, "exit_plan")) try plan_list.append(a, t);
         }
         const plan_tools_mut = try plan_list.toOwnedSlice(a);
         const plan_tools_no_exit_mut = try plan_no_exit_list.toOwnedSlice(a);
         const read_only_tools_mut = try read_only_list.toOwnedSlice(a);
 
-        self.session_mcp_arena = arena;
-        self.session_mcp_clients = clients;
-        self.session_mcp_started = started;
-        self.all_enabled_tools = all_tools_mut;
-        self.plan_tools_slice = plan_tools_mut;
-        self.plan_tools_no_exit_slice = plan_tools_no_exit_mut;
-        self.read_only_tools_slice = read_only_tools_mut;
-        self.discovered_mcp_prompts = try prompts_list.toOwnedSlice(a);
-        self.activateToolsForMode();
+        return PreparedSessionMcp{
+            .arena = arena,
+            .clients = clients,
+            .started = started,
+            .all_enabled_tools = all_tools_mut,
+            .plan_tools_slice = plan_tools_mut,
+            .plan_tools_no_exit_slice = plan_tools_no_exit_mut,
+            .read_only_tools_slice = read_only_tools_mut,
+            .discovered_mcp_prompts = try prompts_list.toOwnedSlice(a),
+        };
+    }
+
+    pub const PreparedSessionMcp = struct {
+        arena: std.heap.ArenaAllocator,
+        clients: []zpi.mcp.Client,
+        started: usize,
+        all_enabled_tools: []agent.Tool,
+        plan_tools_slice: []agent.Tool,
+        plan_tools_no_exit_slice: []agent.Tool,
+        read_only_tools_slice: []agent.Tool,
+        discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt,
+        installed: bool = false,
+
+        pub fn deinit(self: *PreparedSessionMcp) void {
+            if (self.installed) return;
+            for (self.clients[0..self.started]) |*client| client.deinit();
+            self.arena.deinit();
+            self.installed = true;
+        }
+    };
+
+    pub fn prepareSessionMcpServersForMode(self: *Harness, specs: []const SessionMcpSpec, mode: SessionMode) !?PreparedSessionMcp {
+        var sandbox = self.sandbox;
+        if (mode == .default and self.session_mode == .read_only) {
+            if (self.saved_sandbox_mode) |previous| sandbox.mode = previous;
+        } else if (mode == .read_only) {
+            sandbox.mode = .read_only;
+        }
+        return try self.prepareSessionMcpServersForSandbox(specs, sandbox);
+    }
+
+    /// Replace the active session's MCP state with a previously prepared one.
+    /// Takes ownership even when `prepared` is null (which clears old servers).
+    pub fn installPreparedSessionMcp(self: *Harness, prepared: *?PreparedSessionMcp) void {
+        self.clearSessionMcpServers();
+        if (prepared.*) |*state| {
+            self.session_mcp_arena = state.arena;
+            self.session_mcp_clients = state.clients;
+            self.session_mcp_started = state.started;
+            self.all_enabled_tools = state.all_enabled_tools;
+            self.plan_tools_slice = state.plan_tools_slice;
+            self.plan_tools_no_exit_slice = state.plan_tools_no_exit_slice;
+            self.read_only_tools_slice = state.read_only_tools_slice;
+            self.discovered_mcp_prompts = state.discovered_mcp_prompts;
+            state.installed = true;
+            prepared.* = null;
+            self.activateToolsForMode();
+        }
+    }
+
+    pub fn setSessionMcpServers(self: *Harness, specs: []const SessionMcpSpec) !void {
+        self.clearSessionMcpServers();
+        if (specs.len == 0) return;
+        var prepared = try self.prepareSessionMcpServersForSandbox(specs, self.sandbox);
+        self.installPreparedSessionMcp(&prepared);
     }
 
     pub fn formatTodoList(self: *Harness, allocator: std.mem.Allocator) ![]u8 {
@@ -4207,6 +4524,7 @@ pub const Harness = struct {
 
     /// Export the complete active branch (including messages before compaction) to Markdown.
     pub fn exportMarkdown(self: *Harness, allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
         const rel_or_abs = if (trimmed.len > 0) trimmed else "zpi-session-export.md";
         if (std.mem.indexOfScalar(u8, rel_or_abs, 0) != null or !std.unicode.utf8ValidateSlice(rel_or_abs)) return error.InvalidPath;
@@ -4237,6 +4555,7 @@ pub const Harness = struct {
 
     /// Run `git diff` (optionally `--staged` or `--stat`) in the workspace.
     pub fn gitDiff(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
         const staged = std.mem.eql(u8, trimmed, "--staged") or std.mem.eql(u8, trimmed, "--cached");
         const stat_only = std.mem.eql(u8, trimmed, "--stat");
@@ -4246,10 +4565,6 @@ pub const Harness = struct {
             "git status -sb && echo && git diff --stat"
         else
             "git diff";
-        if (self.security_policy.mode == .secure) {
-            const auth = try self.authorizeTarget(.process_exec, .builtin_tool, .command, cmd, null);
-            if (!auth.result.allowed()) return error.CapabilityDenied;
-        }
         const res = try self.runShellHookCommand(allocator, .{ .command = cmd, .timeout_ms = 10_000 }, "");
         defer allocator.free(res.output);
         if (res.exit_code != 0) {
@@ -4301,6 +4616,15 @@ pub const Harness = struct {
         };
     }
 
+    const RewindWriteAuth = struct {
+        h: *Harness,
+        fn authorize(context: *anyopaque, path: []const u8) anyerror!void {
+            const self: *RewindWriteAuth = @ptrCast(@alignCast(context));
+            const auth = try self.h.authorizeTarget(.filesystem_write, .system, .path, path, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+        }
+    };
+
     pub fn rewind(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
         if (self.runtime.running) return error.AgentBusy;
         const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
@@ -4338,6 +4662,17 @@ pub const Harness = struct {
             defer self.checkpoint_mutex.unlock(self.io);
             return self.checkpoints.diffAlloc(allocator, self.io, self.cwd, target_id);
         }
+
+        // Restoring or deleting workspace files is a host-side write: block in
+        // read-only/plan modes and require filesystem.write for every canonical
+        // target path in secure mode (checked before any mutation).
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
+        if (self.sandbox.mode == .read_only) return error.SandboxWriteDenied;
+        var write_auth = RewindWriteAuth{ .h = self };
+        const authorize_write: ?checkpoint.RewindPathAuthorization = if (self.security_policy.mode == .secure)
+            .{ .context = &write_auth, .authorize = RewindWriteAuth.authorize }
+        else
+            null;
 
         // Prepare and validate branch navigation (and optional summary) BEFORE
         // mutating any workspace files so branch/summary errors never leave
@@ -4377,6 +4712,7 @@ pub const Harness = struct {
             .safety_leaf = self.store.active_leaf,
             .created_at_ms = now_ms,
             .persist = persist_opt,
+            .authorize_write = authorize_write,
         }) catch |err| {
             self.checkpoint_mutex.unlock(self.io);
             return err;
@@ -4490,27 +4826,32 @@ pub const Harness = struct {
         var extension_input: ?zpi.extensions.Response = null;
         defer if (extension_input) |*response| response.deinit();
         var effective = prompt;
-        if (self.extension_host) |*host| {
-            extension_input = try host.sendInput(prompt, source);
-            const result = extension_input.?.value();
-            if (result != .object) return error.InvalidExtensionInput;
-            const action = result.object.get("action") orelse return error.InvalidExtensionInput;
-            if (action != .string) return error.InvalidExtensionInput;
-            if (std.mem.eql(u8, action.string, "handled")) return null;
-            if (std.mem.eql(u8, action.string, "transform")) {
-                const text = result.object.get("text") orelse return error.InvalidExtensionInput;
-                if (text != .string or result.object.get("images") != null) return error.UnsupportedExtensionInput;
-                effective = try scratch.dupe(u8, text.string);
-            } else if (!std.mem.eql(u8, action.string, "continue")) return error.InvalidExtensionInput;
+        if (self.session_mode == .default) {
+            if (self.extension_host) |*host| {
+                extension_input = try host.sendInput(prompt, source);
+                const result = extension_input.?.value();
+                if (result != .object) return error.InvalidExtensionInput;
+                const action = result.object.get("action") orelse return error.InvalidExtensionInput;
+                if (action != .string) return error.InvalidExtensionInput;
+                if (std.mem.eql(u8, action.string, "handled")) return null;
+                if (std.mem.eql(u8, action.string, "transform")) {
+                    const text = result.object.get("text") orelse return error.InvalidExtensionInput;
+                    if (text != .string or result.object.get("images") != null) return error.UnsupportedExtensionInput;
+                    effective = try scratch.dupe(u8, text.string);
+                } else if (!std.mem.eql(u8, action.string, "continue")) return error.InvalidExtensionInput;
+            }
         }
         if (try skills.expandCommand(scratch, self.io, effective, self.discovered_skills)) |text| effective = text;
         if (try prompt_templates.expand(scratch, effective, self.discovered_templates)) |text| effective = text;
-        if (try zpi.mcp_tools.expandPromptCommand(scratch, effective, self.discovered_mcp_prompts)) |text| effective = text;
+        if (self.session_mode == .default) {
+            if (try zpi.mcp_tools.expandPromptCommand(scratch, effective, self.discovered_mcp_prompts)) |text| effective = text;
+        }
         if (try self.expandGitAtRefs(scratch, effective)) |text| effective = text;
         return effective;
     }
 
     fn expandGitAtRefs(self: *Harness, scratch: std.mem.Allocator, input: []const u8) !?[]const u8 {
+        if (self.session_mode != .default) return null;
         if (std.mem.indexOf(u8, input, "@git:diff") == null and std.mem.indexOf(u8, input, "@git:staged") == null) {
             return null;
         }
@@ -4696,9 +5037,12 @@ pub const Harness = struct {
         defer if (expanded_template) |text| self.gpa.free(text);
         if (expanded_template) |text| effective = text;
 
-        const expanded_mcp = try zpi.mcp_tools.expandPromptCommand(self.gpa, effective, self.discovered_mcp_prompts);
+        var expanded_mcp: ?[]u8 = null;
         defer if (expanded_mcp) |text| self.gpa.free(text);
-        if (expanded_mcp) |text| effective = text;
+        if (self.session_mode == .default) {
+            expanded_mcp = try zpi.mcp_tools.expandPromptCommand(self.gpa, effective, self.discovered_mcp_prompts);
+            if (expanded_mcp) |text| effective = text;
+        }
 
         return try allocator.dupe(u8, effective);
     }

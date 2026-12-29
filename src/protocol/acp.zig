@@ -158,14 +158,18 @@ const Server = struct {
     pending_mcp_servers: ?[]u8 = null,
     session_seq: u64 = 0,
     request_seq: u64 = 0,
+    output_file: ?std.Io.File = null,
+    prompt_callbacks_installed: bool = false,
+    prompt_unsandboxed_installed: bool = false,
     stop_reason: ?zpi.model.StopReason = null,
     turn_usage: zpi.model.Usage = .{},
 
     fn writeLocked(self: *Server, value: anytype) !void {
         const encoded = try std.json.Stringify.valueAlloc(self.h.gpa, value, .{ .emit_null_optional_fields = false });
         defer self.h.gpa.free(encoded);
-        try std.Io.File.stdout().writeStreamingAll(self.h.io, encoded);
-        try std.Io.File.stdout().writeStreamingAll(self.h.io, "\n");
+        const out = self.output_file orelse std.Io.File.stdout();
+        try out.writeStreamingAll(self.h.io, encoded);
+        try out.writeStreamingAll(self.h.io, "\n");
     }
     fn write(self: *Server, value: anytype) !void {
         self.mutex.lockUncancelable(self.h.io);
@@ -308,11 +312,22 @@ const Server = struct {
     };
 
     fn configOptions(self: *Server, allocator: std.mem.Allocator) ![]ConfigOption {
-        const result = try self.h.switchModel("");
-        var model_list = switch (result) {
-            .listed => |list| list,
-            .switched => unreachable,
-        };
+        return self.configOptionsFor(allocator, self.modeId());
+    }
+
+    fn configOptionsFor(self: *Server, allocator: std.mem.Allocator, mode_id: []const u8) ![]ConfigOption {
+        const snapshot = self.h.snapshotModelConfig();
+        return self.configOptionsForSelection(allocator, mode_id, snapshot.selection, snapshot.thinking_level);
+    }
+
+    fn configOptionsForSelection(
+        self: *Server,
+        allocator: std.mem.Allocator,
+        mode_id: []const u8,
+        selection: harness.Selection,
+        thinking_level: zpi.model.ThinkingLevel,
+    ) ![]ConfigOption {
+        var model_list = try self.h.listModelsFor(selection, thinking_level, false);
         defer model_list.deinit();
 
         const options = try allocator.alloc(ConfigSelectOption, model_list.choices.len);
@@ -346,7 +361,7 @@ const Server = struct {
             .name = "Reasoning effort",
             .category = "thought_level",
             .type = "select",
-            .currentValue = @tagName(self.h.statusSummary().thinking_level),
+            .currentValue = @tagName(thinking_level),
             .options = thought_options,
         };
         config_options[2] = .{
@@ -354,7 +369,7 @@ const Server = struct {
             .name = "Mode",
             .category = "mode",
             .type = "select",
-            .currentValue = self.modeId(),
+            .currentValue = mode_id,
             .options = &mode_options,
         };
         return config_options;
@@ -391,14 +406,16 @@ const Server = struct {
         } else if (is_thought) {
             _ = self.h.setThinking(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
         } else {
-            self.h.setSessionMode(modeFromId(value.string).?);
+            const mode = modeFromId(value.string) orelse return self.rpcError(id, -32602, "Unknown modeId");
+            self.h.setSessionMode(mode) catch |err| return self.modeSwitchError(id, err);
             try self.update(self.session_id.?, .{
                 .sessionUpdate = "current_mode_update",
                 .currentModeId = self.modeId(),
             });
         }
         const options = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        return self.response(id, .{ .configOptions = options });
+        try self.response(id, .{ .configOptions = options });
+        if (is_mode) try self.sendAvailableCommands(self.session_id.?);
     }
 
     fn setMode(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
@@ -409,12 +426,21 @@ const Server = struct {
         const mode_val = params.get("modeId") orelse return self.rpcError(id, -32602, "Missing modeId");
         if (mode_val != .string) return self.rpcError(id, -32602, "modeId must be a string");
         const mode = modeFromId(mode_val.string) orelse return self.rpcError(id, -32602, "Unknown modeId");
-        self.h.setSessionMode(mode);
+        self.h.setSessionMode(mode) catch |err| return self.modeSwitchError(id, err);
         try self.response(id, .{});
         try self.update(self.session_id.?, .{
             .sessionUpdate = "current_mode_update",
             .currentModeId = self.modeId(),
         });
+        try self.sendAvailableCommands(self.session_id.?);
+    }
+
+    fn modeSwitchError(self: *Server, id: std.json.Value, err: anyerror) !void {
+        const message: []const u8 = switch (err) {
+            error.BackgroundTasksActive => "Cannot change mode while background jobs are running; finish or stop them first",
+            else => @errorName(err),
+        };
+        return self.rpcError(id, -32603, message);
     }
 
     /// Validate and (in secure mode) serialize non-empty `mcpServers` BEFORE
@@ -441,29 +467,33 @@ const Server = struct {
         self.interrupt.reset();
     }
 
-    /// Apply previously staged `mcpServers` after a session switch succeeds.
-    /// Always tears down the prior session's MCP servers immediately so no
-    /// tools or prompt commands leak across sessions.
-    fn applySessionMcpServers(self: *Server, servers_val: ?std.json.Value, staged_json: ?[]u8) !void {
-        self.resetSessionBoundary();
+    /// Commit MCP servers after the session swap. Ownership of `staged_json`
+    /// and `prepared` is consumed; the non-secure path was already prepared
+    /// before commit so this step cannot fail.
+    fn commitSessionMcp(self: *Server, staged_json: *?[]u8, prepared: *?harness.Harness.PreparedSessionMcp) void {
         if (self.pending_mcp_servers) |old| {
             self.h.gpa.free(old);
             self.pending_mcp_servers = null;
         }
         if (self.h.security_policy.mode != .secure) {
-            if (staged_json) |s| self.h.gpa.free(s);
-            try self.attachSessionMcpServers(servers_val);
+            if (staged_json.*) |s| self.h.gpa.free(s);
+            staged_json.* = null;
+            self.h.installPreparedSessionMcp(prepared);
             return;
         }
         self.h.clearSessionMcpServers();
-        self.pending_mcp_servers = staged_json;
+        self.pending_mcp_servers = staged_json.*;
+        staged_json.* = null;
     }
 
     /// Attach deferred secure-mode `mcpServers` once the approval callback is active.
+    /// Plan/read-only modes never start MCP processes or ask their grants, so the
+    /// pending list stays intact until a default-mode prompt attaches it.
     /// Preserves `pending_mcp_servers` if cancelled so a subsequent prompt can retry;
     /// returns `true` when one or more servers attached (so callers can refresh commands).
     fn attachPendingSessionMcpServers(self: *Server) !bool {
         if (self.interrupt.isCanceled()) return error.Canceled;
+        if (self.h.session_mode != .default) return false;
         const json = self.pending_mcp_servers orelse return false;
         const parsed = std.json.parseFromSlice(std.json.Value, self.h.gpa, json, .{ .parse_numbers = false }) catch return error.InvalidMcpServers;
         defer parsed.deinit();
@@ -477,16 +507,9 @@ const Server = struct {
         return self.h.session_mcp_started > 0;
     }
 
-    fn attachSessionMcpServers(self: *Server, servers_val: ?std.json.Value) !void {
-        const value = servers_val orelse {
-            self.h.clearSessionMcpServers();
-            return;
-        };
+    fn parseSessionMcpSpecs(arena: std.mem.Allocator, servers_val: ?std.json.Value) ![]harness.Harness.SessionMcpSpec {
+        const value = servers_val orelse return &.{};
         if (value != .array) return error.InvalidMcpServers;
-        var scratch = std.heap.ArenaAllocator.init(self.h.gpa);
-        defer scratch.deinit();
-        const a = scratch.allocator();
-
         var specs: std.ArrayList(harness.Harness.SessionMcpSpec) = .empty;
         for (value.array.items) |item| {
             if (item != .object) continue;
@@ -510,12 +533,12 @@ const Server = struct {
                             const hk = entry.object.get("name") orelse continue;
                             const val = entry.object.get("value") orelse continue;
                             if (hk == .string and val == .string and hk.string.len > 0) {
-                                try hdrs.append(a, .{ .name = hk.string, .value = val.string });
+                                try hdrs.append(arena, .{ .name = hk.string, .value = val.string });
                             }
                         }
                     }
                 }
-                try specs.append(a, .{
+                try specs.append(arena, .{
                     .name = name_val.string,
                     .transport = if (std.mem.eql(u8, type_str, "http")) .http else .sse,
                     .url = url_val.string,
@@ -525,11 +548,11 @@ const Server = struct {
                 const cmd_val = obj.get("command") orelse continue;
                 if (cmd_val != .string or cmd_val.string.len == 0) continue;
                 var argv: std.ArrayList([]const u8) = .empty;
-                try argv.append(a, cmd_val.string);
+                try argv.append(arena, cmd_val.string);
                 if (obj.get("args")) |av| {
                     if (av == .array) {
                         for (av.array.items) |arg| {
-                            if (arg == .string) try argv.append(a, arg.string);
+                            if (arg == .string) try argv.append(arena, arg.string);
                         }
                     }
                 }
@@ -541,12 +564,12 @@ const Server = struct {
                             const ek = entry.object.get("name") orelse continue;
                             const val = entry.object.get("value") orelse continue;
                             if (ek == .string and val == .string and ek.string.len > 0) {
-                                try env_list.append(a, .{ .name = ek.string, .value = val.string });
+                                try env_list.append(arena, .{ .name = ek.string, .value = val.string });
                             }
                         }
                     }
                 }
-                try specs.append(a, .{
+                try specs.append(arena, .{
                     .name = name_val.string,
                     .transport = .stdio,
                     .argv = argv.items,
@@ -554,7 +577,14 @@ const Server = struct {
                 });
             }
         }
-        try self.h.setSessionMcpServers(specs.items);
+        return specs.toOwnedSlice(arena);
+    }
+
+    fn attachSessionMcpServers(self: *Server, servers_val: ?std.json.Value) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer scratch.deinit();
+        const specs = try parseSessionMcpSpecs(scratch.allocator(), servers_val);
+        try self.h.setSessionMcpServers(specs);
     }
 
     fn newSession(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
@@ -577,37 +607,52 @@ const Server = struct {
             defer self.h.gpa.free(message);
             return self.rpcError(id, -32602, message);
         }
-        const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        var staged_owned = true;
-        errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
-        self.h.setSessionMode(.default);
-        _ = self.h.newSession() catch |err| {
-            if (staged_mcp) |s| self.h.gpa.free(s);
-            staged_owned = false;
-            return self.rpcError(id, -32603, @errorName(err));
-        };
-        staged_owned = false;
-        self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err| {
-            if (self.session_id) |old| self.h.gpa.free(old);
-            self.session_id = null;
-            return self.rpcError(id, -32603, @errorName(err));
-        };
-        const next_id = if (self.h.store.file_path) |path| blk: {
-            self.h.store.ensureMaterialized() catch |err| {
-                if (self.session_id) |old| self.h.gpa.free(old);
-                self.session_id = null;
-                return self.rpcError(id, -32603, @errorName(err));
-            };
-            break :blk try self.h.gpa.dupe(u8, path);
-        } else blk: {
-            self.session_seq += 1;
-            break :blk try self.h.gpa.print("zpi-{d}", .{self.session_seq});
-        };
-        if (self.session_id) |old| self.h.gpa.free(old);
-        self.session_id = next_id;
+        var staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        defer if (staged_mcp) |s| self.h.gpa.free(s);
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
-        const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        // Build all fallible response data and the staged session before
+        // touching the active session.
+        const options = self.configOptionsFor(arena.allocator(), "default") catch |err| {
+            return self.rpcError(id, -32603, @errorName(err));
+        };
+        var prepared = self.h.prepareNewSession() catch |err| {
+            return self.rpcError(id, -32603, @errorName(err));
+        };
+        defer prepared.deinit();
+        var next_id: ?[]u8 = null;
+        defer if (next_id) |s| self.h.gpa.free(s);
+        var next_seq: ?u64 = null;
+        if (prepared.filePath()) |path| {
+            next_id = try self.h.gpa.dupe(u8, path);
+        } else {
+            next_seq = self.session_seq + 1;
+            next_id = try self.h.gpa.print("zpi-{d}", .{next_seq.?});
+        }
+        var prepared_mcp: ?harness.Harness.PreparedSessionMcp = null;
+        defer if (prepared_mcp) |*state| state.deinit();
+        self.interrupt.reset();
+        if (self.h.security_policy.mode != .secure) {
+            var specs_arena = std.heap.ArenaAllocator.init(self.h.gpa);
+            defer specs_arena.deinit();
+            const specs = parseSessionMcpSpecs(specs_arena.allocator(), params.get("mcpServers")) catch |err| {
+                return self.rpcError(id, -32603, @errorName(err));
+            };
+            prepared_mcp = self.h.prepareSessionMcpServersForMode(specs, .default) catch |err| {
+                return self.rpcError(id, -32603, @errorName(err));
+            };
+        }
+        prepared.materialize() catch |err| {
+            return self.rpcError(id, -32603, @errorName(err));
+        };
+        _ = prepared.commit();
+        self.resetSessionBoundary();
+        self.h.setSessionMode(.default) catch {};
+        self.commitSessionMcp(&staged_mcp, &prepared_mcp);
+        if (next_seq) |seq| self.session_seq = seq;
+        if (self.session_id) |old| self.h.gpa.free(old);
+        self.session_id = next_id.?;
+        next_id = null;
         try self.response(id, .{
             .sessionId = self.session_id.?,
             .modes = self.modeState(),
@@ -649,29 +694,48 @@ const Server = struct {
         const active_cwd = try std.fs.path.resolveAlloc(self.h.gpa, &.{self.h.runtime.cwd});
         defer self.h.gpa.free(active_cwd);
         if (!std.mem.eql(u8, requested_cwd, active_cwd)) return self.rpcError(id, -32602, "session cwd does not match the zpi working directory");
-        const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        var staged_owned = true;
-        errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
-        const next_id = try self.h.gpa.dupe(u8, path);
-        self.h.setSessionMode(.default);
-        _ = self.h.resumeSessionForWorkspace(path, requested_cwd) catch |err| {
-            self.h.gpa.free(next_id);
-            if (staged_mcp) |s| self.h.gpa.free(s);
-            staged_owned = false;
+        var staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        defer if (staged_mcp) |s| self.h.gpa.free(s);
+        // Stage the target session and MCP attachment without touching the
+        // active session. Repairs are persisted only inside commit(), after
+        // every validation and resource setup has succeeded.
+        var prepared = self.h.prepareResumeSessionForWorkspace(path, requested_cwd) catch |err| {
             return self.rpcError(id, -32002, @errorName(err));
         };
-        staged_owned = false;
-        self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err| {
-            self.h.gpa.free(next_id);
-            if (self.session_id) |old| self.h.gpa.free(old);
-            self.session_id = null;
+        defer prepared.deinit();
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        const options = self.configOptionsForSelection(arena.allocator(), "default", prepared.selection, prepared.thinking_level) catch |err| {
             return self.rpcError(id, -32603, @errorName(err));
         };
+        var next_id: ?[]u8 = self.h.gpa.dupe(u8, path) catch |err| {
+            return self.rpcError(id, -32603, @errorName(err));
+        };
+        defer if (next_id) |s| self.h.gpa.free(s);
+        var prepared_mcp: ?harness.Harness.PreparedSessionMcp = null;
+        defer if (prepared_mcp) |*state| state.deinit();
+        self.interrupt.reset();
+        if (self.h.security_policy.mode != .secure) {
+            var specs_arena = std.heap.ArenaAllocator.init(self.h.gpa);
+            defer specs_arena.deinit();
+            const specs = parseSessionMcpSpecs(specs_arena.allocator(), params.get("mcpServers")) catch |err| {
+                return self.rpcError(id, -32603, @errorName(err));
+            };
+            prepared_mcp = self.h.prepareSessionMcpServersForMode(specs, .default) catch |err| {
+                return self.rpcError(id, -32603, @errorName(err));
+            };
+        }
+        const committed = prepared.commitWithReplay(arena.allocator()) catch |err| {
+            return self.rpcError(id, -32603, @errorName(err));
+        };
+        self.resetSessionBoundary();
+        self.h.setSessionMode(.default) catch {};
+        self.commitSessionMcp(&staged_mcp, &prepared_mcp);
         if (self.session_id) |old| self.h.gpa.free(old);
-        self.session_id = next_id;
+        self.session_id = next_id.?;
+        next_id = null;
         // Replay the active branch so the editor can render prior turns.
-        const entries = self.h.store.activePath(self.h.gpa) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        defer self.h.gpa.free(entries);
+        const entries: []const zpi.session.EntryView = committed.replay orelse &.{};
         for (entries) |entry| {
             const message = entry.message;
             switch (message.role) {
@@ -710,9 +774,6 @@ const Server = struct {
                 .system => {},
             }
         }
-        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
-        defer arena.deinit();
-        const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
         try self.response(id, .{ .modes = self.modeState(), .configOptions = options });
         try self.sendAvailableCommands(self.session_id.?);
     }
@@ -728,8 +789,11 @@ const Server = struct {
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        // Plan and read-only modes block host-side shell/disk mutations, so
+        // commands that run goals/rewinds or trigger MCP prompts are omitted.
+        const allows_host_mutations = self.h.session_mode == .default;
         var commands: std.ArrayList(AvailableCommand) = .empty;
-        try commands.append(a, .{
+        if (allows_host_mutations) try commands.append(a, .{
             .name = "goal",
             .description = "Run autonomous goal loop until verified (/goal [--max-iterations N] [--verify CMD] <objective> | status)",
         });
@@ -741,7 +805,7 @@ const Server = struct {
             .name = "todo",
             .description = "Show current session task list",
         });
-        try commands.append(a, .{
+        if (allows_host_mutations) try commands.append(a, .{
             .name = "diff",
             .description = "Show workspace git diff (/diff [--staged|--stat])",
         });
@@ -749,7 +813,7 @@ const Server = struct {
             .name = "history",
             .description = "Inspect full active branch history including pre-compaction turns",
         });
-        try commands.append(a, .{
+        if (allows_host_mutations) try commands.append(a, .{
             .name = "rewind",
             .description = "List, diff, or undo persisted file edit checkpoints (/rewind [list|diff|last|#id] [--branch [--summary]])",
         });
@@ -763,11 +827,13 @@ const Server = struct {
         for (self.h.discovered_templates) |template| {
             try commands.append(a, .{ .name = try a.dupe(u8, template.name), .description = "Prompt template" });
         }
-        for (self.h.discovered_mcp_prompts) |mcp_prompt| {
-            try commands.append(a, .{
-                .name = try a.dupe(u8, mcp_prompt.command_name),
-                .description = if (mcp_prompt.description.len > 0) mcp_prompt.description else "MCP prompt",
-            });
+        if (allows_host_mutations) {
+            for (self.h.discovered_mcp_prompts) |mcp_prompt| {
+                try commands.append(a, .{
+                    .name = try a.dupe(u8, mcp_prompt.command_name),
+                    .description = if (mcp_prompt.description.len > 0) mcp_prompt.description else "MCP prompt",
+                });
+            }
         }
         try self.update(session_id, .{
             .sessionUpdate = "available_commands_update",
@@ -845,12 +911,16 @@ const Server = struct {
                 false
             else
                 return try scratch.dupe(u8, "Usage: /plan [on|off|toggle|status]");
-            self.h.setPlanMode(next_state);
+            self.h.setPlanMode(next_state) catch |err| {
+                if (err == error.BackgroundTasksActive) return try scratch.dupe(u8, "Cannot change mode while background jobs are running; finish or stop them first.");
+                return err;
+            };
             if (self.session_id) |sid| {
                 self.update(sid, .{
                     .sessionUpdate = "current_mode_update",
                     .currentModeId = self.modeId(),
                 }) catch {};
+                self.sendAvailableCommands(sid) catch {};
             }
             return try scratch.dupe(u8, if (next_state) "Plan Mode enabled (read-only tools only)." else "Plan Mode disabled (full tool set restored).");
         }
@@ -1030,15 +1100,10 @@ const Server = struct {
         self.h.approval = approveErased;
         self.h.approval_context = self;
         self.h.setPlanApprovalCallback(self, planApprovalErased);
-        const install_escalation_callback = self.h.canEscalateUnsandboxedBash();
-        if (install_escalation_callback) {
+        self.prompt_callbacks_installed = true;
+        if (self.h.canEscalateUnsandboxedBash()) {
             self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
-        }
-        defer {
-            self.h.approval = null;
-            self.h.approval_context = null;
-            self.h.setPlanApprovalCallback(null, null);
-            if (install_escalation_callback) self.h.setUnsandboxedBashCallback(null, null);
+            self.prompt_unsandboxed_installed = true;
         }
         // Secure mode: attach client mcpServers once approval is active. For
         // `/mcp:` prompts attach BEFORE preparePrompt() so first-turn MCP
@@ -1096,6 +1161,18 @@ const Server = struct {
 
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
+        // Clear callbacks and rebuild the mode tool table before releasing
+        // busy so the next request cannot race stale prompt state.
+        if (self.prompt_callbacks_installed) {
+            self.prompt_callbacks_installed = false;
+            self.h.approval = null;
+            self.h.approval_context = null;
+            self.h.setPlanApprovalCallback(null, null);
+            if (self.prompt_unsandboxed_installed) {
+                self.prompt_unsandboxed_installed = false;
+                self.h.setUnsandboxedBashCallback(null, null);
+            }
+        }
         const aborted = self.interrupt.isCanceled();
         const reason: ?zpi.model.StopReason = self.stop_reason;
         const u = self.turn_usage;
@@ -1156,7 +1233,10 @@ const Server = struct {
         } else |err| {
             const stop: []const u8 = if (err == error.Canceled or aborted) "cancelled" else "refusal";
             if (err != error.Canceled and !aborted) {
-                const message = std.fmt.allocPrint(self.h.gpa, "Turn failed: {s}", .{@errorName(err)}) catch null;
+                const message = if (err == error.HostCommandBlockedByMode)
+                    std.fmt.allocPrint(self.h.gpa, "Turn failed: {s} (host-side actions are unavailable in plan/read-only mode; switch to default mode first)", .{@errorName(err)}) catch null
+                else
+                    std.fmt.allocPrint(self.h.gpa, "Turn failed: {s}", .{@errorName(err)}) catch null;
                 defer if (message) |text| self.h.gpa.free(text);
                 self.writeLocked(.{ .jsonrpc = "2.0", .method = "session/update", .params = .{
                     .sessionId = job.session_id,
@@ -1316,6 +1396,7 @@ const Server = struct {
                         .sessionUpdate = "current_mode_update",
                         .currentModeId = self.modeId(),
                     }) catch {};
+                    self.sendAvailableCommands(sid) catch {};
                 }
             }
             return outcome;
@@ -1331,12 +1412,13 @@ const Server = struct {
         );
         return switch (outcome) {
             .plan_approve => blk: {
-                self.h.setSessionMode(.default);
+                self.h.setSessionMode(.default) catch |err| return err;
                 if (self.session_id) |sid| {
                     self.update(sid, .{
                         .sessionUpdate = "current_mode_update",
                         .currentModeId = self.modeId(),
                     }) catch {};
+                    self.sendAvailableCommands(sid) catch {};
                 }
                 break :blk .approved;
             },
@@ -1625,4 +1707,255 @@ test "ACP plan approval options parse and resolve through the permission registr
     defer reg.unregisterLocked(&plan_entry2);
     try std.testing.expect(reg.resolveLocked("perm-plan-2", .plan_approve));
     try std.testing.expectEqual(PermissionOption.plan_approve, plan_entry2.option);
+}
+
+test "ACP finishPrompt clears callbacks and rebuilds plan tools before releasing busy" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", dir);
+    const h = try harness.Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .session_dir = dir,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+    var interrupt = try zpi.model.Interrupt.init();
+    defer interrupt.deinit(io);
+    var out_file = try tmp.dir.createFile(io, "acp-output.jsonl", .{});
+    defer out_file.close(io);
+    var server: Server = .{ .h = h, .interrupt = &interrupt, .output_file = out_file };
+    const callbacks = struct {
+        fn approve(_: ?*anyopaque, _: zpi.security.Request) anyerror!zpi.security.ApprovalOutcome {
+            return .denied;
+        }
+        fn plan(_: ?*anyopaque, _: []const u8, _: std.mem.Allocator, _: ?zpi.model.Cancel) anyerror!harness.plan_tools.PlanApprovalOutcome {
+            return .rejected;
+        }
+        fn hasTool(tools: []const zpi.agent.Tool, name: []const u8) bool {
+            for (tools) |tool| {
+                if (std.mem.eql(u8, tool.definition.name, name)) return true;
+            }
+            return false;
+        }
+    };
+    try h.setSessionMode(.plan);
+    h.approval = callbacks.approve;
+    h.approval_context = &server;
+    h.setPlanApprovalCallback(&server, callbacks.plan);
+    server.prompt_callbacks_installed = true;
+    try std.testing.expect(callbacks.hasTool(h.enabled_tools, "exit_plan"));
+    server.busy = true;
+    const job = try h.gpa.create(PromptJob);
+    job.* = .{
+        .id = .{ .number = try h.gpa.dupe(u8, "1") },
+        .session_id = try h.gpa.dupe(u8, "test-session"),
+        .text = try h.gpa.dupe(u8, ""),
+    };
+    defer {
+        switch (job.id) {
+            .text, .number => |value| h.gpa.free(value),
+        }
+        h.gpa.free(job.session_id);
+        h.gpa.free(job.text);
+        h.gpa.destroy(job);
+    }
+    server.finishPrompt(job, .{ .handled = true, .final_text = "done" });
+    try std.testing.expect(!server.busy);
+    try std.testing.expect(h.approval == null and h.approval_context == null);
+    try std.testing.expect(!callbacks.hasTool(h.enabled_tools, "exit_plan"));
+}
+
+test "ACP loadSession failures before commit preserve the active session id, mode, and history" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
+    defer a.free(models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+        ,
+    });
+    const s1_path = try std.fs.path.join(a, &.{ dir, "active.jsonl" });
+    defer a.free(s1_path);
+    const target_path = try std.fs.path.join(a, &.{ dir, "target.jsonl" });
+    defer a.free(target_path);
+    try zpi.session.writeTranscript(a, io, s1_path, dir, &.{
+        .{ .role = .user, .content = &.{.{ .text = "active marker" }} },
+    });
+    try zpi.session.writeTranscript(a, io, target_path, dir, &.{
+        .{ .role = .user, .content = &.{.{ .text = "target marker" }} },
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", dir);
+    try env.put("ZPI_MODELS_FILE", models_path);
+    const h = try harness.Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .session = s1_path,
+        .session_dir = dir,
+        .provider = "fixture",
+        .model = "m",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+    var interrupt = try zpi.model.Interrupt.init();
+    defer interrupt.deinit(io);
+    var out_file = try tmp.dir.createFile(io, "acp-load-output.jsonl", .{});
+    defer out_file.close(io);
+    var server: Server = .{ .h = h, .interrupt = &interrupt, .output_file = out_file };
+    server.session_id = try h.gpa.dupe(u8, s1_path);
+    defer if (server.session_id) |sid| h.gpa.free(sid);
+    try h.setSessionMode(.plan);
+
+    var params: std.json.ObjectMap = .empty;
+    defer params.deinit(a);
+    var mcp_servers = std.json.Array.init(a);
+    defer mcp_servers.deinit();
+    try params.put(a, "sessionId", .{ .string = target_path });
+    try params.put(a, "cwd", .{ .string = dir });
+    try params.put(a, "mcpServers", .{ .array = mcp_servers });
+
+    // Config reads fail after the target session was staged but before commit.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = models_path, .data = "{not-valid-json" });
+    try server.loadSession(.{ .integer = 1 }, params);
+    try std.testing.expectEqualStrings(s1_path, server.session_id.?);
+    try std.testing.expectEqual(harness.SessionMode.plan, h.session_mode);
+    try std.testing.expectEqualStrings(s1_path, h.store.file_path.?);
+    var stats = try h.sessionStats();
+    try std.testing.expectEqual(@as(usize, 1), stats.total_messages);
+    try std.testing.expectEqualStrings("fixture", stats.provider);
+    try std.testing.expectEqualStrings("m", stats.model);
+    const active_entries = try h.store.projectedActivePath(a);
+    defer a.free(active_entries);
+    try std.testing.expectEqualStrings("active marker", active_entries[0].message.content[0].text);
+
+    // Restoring a valid catalog makes the staged load commit atomically.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+        ,
+    });
+    try server.loadSession(.{ .integer = 2 }, params);
+    try std.testing.expectEqualStrings(target_path, server.session_id.?);
+    try std.testing.expectEqual(harness.SessionMode.default, h.session_mode);
+    try std.testing.expectEqualStrings(target_path, h.store.file_path.?);
+    stats = try h.sessionStats();
+    try std.testing.expectEqual(@as(usize, 1), stats.total_messages);
+    const target_entries = try h.store.projectedActivePath(a);
+    defer a.free(target_entries);
+    try std.testing.expectEqualStrings("target marker", target_entries[0].message.content[0].text);
+}
+
+test "ACP failed load leaves target JSONL unchanged until commit persists repairs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
+    defer a.free(models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+        ,
+    });
+    const s1_path = try std.fs.path.join(a, &.{ dir, "active.jsonl" });
+    defer a.free(s1_path);
+    const target_path = try std.fs.path.join(a, &.{ dir, "pending.jsonl" });
+    defer a.free(target_path);
+    try zpi.session.writeTranscript(a, io, s1_path, dir, &.{
+        .{ .role = .user, .content = &.{.{ .text = "active marker" }} },
+    });
+    try zpi.session.writeTranscript(a, io, target_path, dir, &.{
+        .{ .role = .user, .content = &.{.{ .text = "pending marker" }} },
+        .{ .role = .assistant, .content = &.{.{ .tool_call = .{ .id = "call-1", .name = "read", .arguments = .{ .object = .empty } } }} },
+    });
+    const target_before = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(target_before);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", dir);
+    try env.put("ZPI_MODELS_FILE", models_path);
+    const h = try harness.Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .session = s1_path,
+        .session_dir = dir,
+        .provider = "fixture",
+        .model = "m",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+    var interrupt = try zpi.model.Interrupt.init();
+    defer interrupt.deinit(io);
+    var out_file = try tmp.dir.createFile(io, "acp-pending-output.jsonl", .{});
+    defer out_file.close(io);
+    var server: Server = .{ .h = h, .interrupt = &interrupt, .output_file = out_file };
+    server.session_id = try h.gpa.dupe(u8, s1_path);
+    defer if (server.session_id) |sid| h.gpa.free(sid);
+    try h.setSessionMode(.plan);
+
+    var params: std.json.ObjectMap = .empty;
+    defer params.deinit(a);
+    var mcp_servers = std.json.Array.init(a);
+    defer mcp_servers.deinit();
+    try params.put(a, "sessionId", .{ .string = target_path });
+    try params.put(a, "cwd", .{ .string = dir });
+    try params.put(a, "mcpServers", .{ .array = mcp_servers });
+
+    // Config validation fails after prepare staged a tool-result repair; the
+    // target JSONL and the active session must remain unchanged.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = models_path, .data = "{not-valid-json" });
+    try server.loadSession(.{ .integer = 1 }, params);
+    const target_after_failure = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(target_after_failure);
+    try std.testing.expectEqualSlices(u8, target_before, target_after_failure);
+    try std.testing.expectEqualStrings(s1_path, server.session_id.?);
+    try std.testing.expectEqual(harness.SessionMode.plan, h.session_mode);
+    try std.testing.expectEqualStrings(s1_path, h.store.file_path.?);
+
+    // Successful commit persists the repair and switches sessions atomically.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+        ,
+    });
+    try server.loadSession(.{ .integer = 2 }, params);
+    try std.testing.expectEqualStrings(target_path, server.session_id.?);
+    try std.testing.expectEqual(harness.SessionMode.default, h.session_mode);
+    const projected = try h.store.projectedActivePath(a);
+    defer a.free(projected);
+    var saw_repair = false;
+    for (projected) |entry| {
+        if (entry.message.tool_call_id) |call_id| {
+            if (std.mem.eql(u8, call_id, "call-1") and entry.message.role == .tool_result) saw_repair = true;
+        }
+    }
+    try std.testing.expect(saw_repair);
+    const target_after_commit = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(target_after_commit);
+    try std.testing.expect(target_after_commit.len > target_before.len);
 }

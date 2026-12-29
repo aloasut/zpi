@@ -123,7 +123,7 @@ const help =
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
     \\  --verbose                  Static build details and hints for every error (stderr)
-    \\  ZPI_MODELS_JSON=JSON       Inline providers JSON merged over the models file (max 4 MiB)
+    \\  ZPI_MODELS_JSON=JSON       Inline providers JSON; same-name providers replace models file entries (max 4 MiB)
     \\  ZPI_TRACE_PROVIDER=1       Trace OpenAI Chat Completions stream failures to stderr
     \\  ZPI_TRACE_PERF=1           Trace resume, history render, and shutdown phase timings to stderr
     \\  -h, --help             Show help
@@ -134,8 +134,8 @@ const help =
     \\Initial prompt: stdin + text files + PROMPT, up to 4 MiB total.
     \\Piped stdin: UTF-8, up to 1 MiB; trimmed and prepended without a separator.
     \\Models: ~/.zpi/agent/models.json; PI_CODING_AGENT_DIR, ZPI_MODELS_FILE,
-    \\--models-file override in order. ZPI_MODELS_JSON merges inline providers (same
-    \\schema; env provider fields override, models merge by id). Sessions use ~/.zpi/agent/sessions/. Tools run with
+    \\--models-file override in order. ZPI_MODELS_JSON adds providers (same schema;
+    \\same-name providers replace file providers as a whole). Sessions use ~/.zpi/agent/sessions/. Tools run with
     \\your process permissions. Native plugins are experimental; pi parity remains incomplete.
     \\
 ;
@@ -610,7 +610,9 @@ fn run(init: std.process.Init) !void {
             h.setAskUserCallback(&adapter, CliAdapter.askUserErased);
             if (!options.unattended) {
                 h.setPathAccessCallback(&adapter, CliAdapter.requestPathAccessErased);
-                h.setUnsandboxedBashCallback(&adapter, CliAdapter.requestUnsandboxedBashErased);
+                if (h.canEscalateUnsandboxedBash()) {
+                    h.setUnsandboxedBashCallback(&adapter, CliAdapter.requestUnsandboxedBashErased);
+                }
             }
             const untrusted_ctx_count: usize = if (h.project_context == null and !options.no_context_files) blk: {
                 const probe_rep = context_files.probe(init.io, a, h.cwd) catch break :blk 0;

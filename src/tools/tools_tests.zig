@@ -402,3 +402,52 @@ test "bash unsandboxed parameter enforces interactive approval callback under co
     try std.testing.expect(saw_expected_cmd);
     try std.testing.expect(std.mem.indexOf(u8, allowed.text, "one-shot-ok") != null);
 }
+
+test "sandbox blocked hint separates interactive escalation from callback routing" {
+    const interactive = tools_mod.sandboxBlockedHint(true);
+    const unavailable = tools_mod.sandboxBlockedHint(false);
+    try std.testing.expect(std.mem.indexOf(u8, interactive, "unsandboxed: true` (triggers one-shot user confirmation)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interactive, "unavailable in this session") == null);
+    try std.testing.expect(std.mem.indexOf(u8, unavailable, "unavailable in this session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unavailable, "do not retry `bash` with `unsandboxed: true`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unavailable, "triggers one-shot user confirmation") == null);
+
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var set = try tools_mod.ToolSet.initWithOptions(a, .{
+        .cwd = fixture.path,
+        .sandbox = .{
+            .mode = .workspace_write,
+            .workspace = fixture.path,
+        },
+    });
+    defer set.deinit();
+
+    // Escalation is not offered interactively, but the registered callback is
+    // still consulted so unattended auto-deny can fail-stop the turn.
+    set.setUnsandboxedEscalationAllowed(false);
+    const Hooks = struct {
+        fn fail(ctx_ptr: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: ?agent.model.Cancel) anyerror!bool {
+            const called: *bool = @ptrCast(@alignCast(ctx_ptr));
+            called.* = true;
+            return error.CapabilityDenied;
+        }
+        fn deny(ctx_ptr: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: ?agent.model.Cancel) anyerror!bool {
+            const called: *bool = @ptrCast(@alignCast(ctx_ptr));
+            called.* = true;
+            return false;
+        }
+    };
+    var called = false;
+    set.setUnsandboxedBashCallback(&called, Hooks.fail);
+    try std.testing.expectError(error.CapabilityDenied, Fixture.run(set.tools[3], fixture.context(), "{\"command\":\"echo hi\",\"unsandboxed\":true}"));
+    try std.testing.expect(called);
+
+    called = false;
+    set.setUnsandboxedBashCallback(&called, Hooks.deny);
+    const denied = try Fixture.run(set.tools[3], fixture.context(), "{\"command\":\"echo hi\",\"unsandboxed\":true}");
+    try std.testing.expect(called);
+    try std.testing.expect(denied.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, denied.text, "User denied") != null);
+}

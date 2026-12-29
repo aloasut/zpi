@@ -16,6 +16,8 @@ pub const Selection = struct {
     provider: []const u8 = "openai",
     model: []const u8 = "gpt-4o-mini",
     endpoint: []const u8 = "https://api.openai.com/v1/chat/completions",
+    /// Normalized base URL before the API path suffix is appended.
+    base_endpoint: []const u8 = "",
     api_key: []const u8 = "",
     has_custom_endpoint: bool = false,
     use_oauth_bearer: bool = false,
@@ -46,6 +48,9 @@ pub const Overrides = struct {
     /// Diagnostic/local preflight callers can resolve stored credentials without
     /// refreshing expired OAuth tokens or making network requests.
     allow_auth_refresh: bool = true,
+    /// Resolve only the provider-level endpoint, credentials, and headers,
+    /// ignoring per-model baseUrl/headers overrides (used by `models sync`).
+    provider_scope: bool = false,
 };
 pub const ModelChoice = struct {
     provider: []const u8,
@@ -165,16 +170,22 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     }
 
     const builtin_prov = catalog.findProvider(provider);
+    const builtin_base_url: ?[]const u8 = if (builtin_prov) |bp| try normalizeEndpoint(allocator, bp.base_url, .base_url) else null;
     const default_model_from_env = if (builtin_prov) |bp| (if (bp.model_env) |me| env.get(me) else null) else null;
-    const default_base_from_env = if (builtin_prov) |bp| (if (bp.base_url_env) |be| env.get(be) else null) else null;
+    const default_base_from_env: ?[]const u8 = if (builtin_prov) |bp| blk: {
+        const raw = if (bp.base_url_env) |be| env.get(be) else null;
+        break :blk if (raw) |u| try normalizeEndpoint(allocator, u, .base_url) else null;
+    } else null;
     const default_env_key = if (builtin_prov) |bp| catalog.resolveEnvApiKey(bp, env) else null;
+    const initial_base = default_base_from_env orelse builtin_base_url orelse "https://api.openai.com/v1";
 
     var result: Selection = .{
         .api = if (builtin_prov) |bp| bp.api else .openai_completions,
         .provider = provider,
         .model = model_override orelse default_model_from_env orelse (if (builtin_prov) |bp| bp.default_model else "gpt-4o-mini"),
-        .endpoint = default_base_from_env orelse (if (builtin_prov) |bp| bp.base_url else "https://api.openai.com/v1"),
-        .api_key = default_env_key orelse "",
+        .endpoint = initial_base,
+        .base_endpoint = initial_base,
+        .api_key = "",
         .has_custom_endpoint = default_base_from_env != null,
         .thinking_suffix = thinking_suffix,
     };
@@ -199,46 +210,39 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         }
     }
 
-    // Resolve OAuth / auth.json credentials when no explicit CLI key or env key overrides.
-    var auth_headers: []const std.http.Header = &.{};
-    if (effective_api_key == null and result.api_key.len == 0) {
-        const resolved_auth_opt = oauth.resolveValidCredential(allocator, io, env, provider, overrides.allow_auth_refresh) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => return err,
-            else => null,
-        };
-        if (resolved_auth_opt) |resolved_auth| {
-            result.api_key = resolved_auth.token;
-            result.use_oauth_bearer = resolved_auth.is_oauth;
-            if (resolved_auth.endpoint_override) |ep| {
-                if (default_base_from_env == null) result.endpoint = ep;
-            }
-            auth_headers = resolved_auth.extra_headers;
-        }
-    } else if (builtin_prov != null) {
-        // Even with env tokens (e.g. GITHUB_COPILOT_TOKEN), attach required provider headers.
-        auth_headers = try oauth.providerRuntimeHeaders(allocator, provider, .{ .access = result.api_key });
-    }
-
+    var configured_base_explicit = false;
+    // Provider credentials and headers bind to provider.baseUrl; model-level
+    // headers and modelOverrides bind to that model's effective base URL.
+    var provider_binding: ?[]const u8 = null;
+    var model_binding: ?[]const u8 = null;
+    var configured_api_key: ?[]const u8 = null;
+    var provider_headers: []const std.http.Header = &.{};
+    var model_headers_resolved: []const std.http.Header = &.{};
     var found_provider = builtin_prov != null;
+    var has_provider_entry = false;
     if (providers) |configured| {
         if (configured.object.get(provider)) |entry| {
             if (entry != .object) return error.InvalidModelsConfig;
             found_provider = true;
+            has_provider_entry = true;
             if (entry.object.get("api")) |api| result.api = try parseApi(try str(api));
             if (entry.object.get("baseUrl")) |base| {
-                result.endpoint = try str(base);
+                const normalized = try normalizeEndpoint(allocator, try str(base), .base_url);
+                result.endpoint = normalized;
+                result.base_endpoint = normalized;
                 result.has_custom_endpoint = true;
+                configured_base_explicit = true;
+                provider_binding = normalized;
             }
             if (entry.object.get("apiKey")) |key| {
-                result.api_key = try resolveKey(allocator, env, try str(key));
-                result.use_oauth_bearer = std.mem.startsWith(u8, result.api_key, "sk-ant-oat") or std.mem.startsWith(u8, result.api_key, "ya29.");
+                configured_api_key = try resolveKey(allocator, env, try str(key));
             }
             if (entry.object.get("temperature")) |v| result.temperature = try parseTemperature(v);
             if (entry.object.get("topP")) |v| result.top_p = try parseTopP(v);
             if (entry.object.get("defaultThinkingLevel")) |v| result.default_thinking_level = try parseDefaultThinkingLevel(v);
             try applyReasoningEffortAliases(allocator, &result.reasoning_effort_aliases, entry.object.get("reasoningEffortAliases"));
             try mergeExtraBodyLayer(allocator, &result.extra_body, entry.object.get("extra_body"));
-            const provider_headers = entry.object.get("headers");
+            const provider_headers_raw = entry.object.get("headers");
             const provider_compat = entry.object.get("compat");
             var model_headers: ?std.json.Value = null;
             var model_compat: ?std.json.Value = null;
@@ -251,13 +255,19 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                 for (models.array.items) |model| {
                     if (!std.mem.eql(u8, try str(try field(model, "id")), result.model)) continue;
                     model_context_window = if (result.context_window > 0) result.context_window else 128000;
-                    if (model.object.get("api")) |api| result.api = try parseApi(try str(api));
-                    if (model.object.get("baseUrl")) |base| {
-                        result.endpoint = try str(base);
-                        result.has_custom_endpoint = true;
+                    if (!overrides.provider_scope) {
+                        if (model.object.get("api")) |api| result.api = try parseApi(try str(api));
+                        if (model.object.get("baseUrl")) |base| {
+                            const normalized = try normalizeEndpoint(allocator, try str(base), .base_url);
+                            result.endpoint = normalized;
+                            result.base_endpoint = normalized;
+                            result.has_custom_endpoint = true;
+                            configured_base_explicit = true;
+                            model_binding = normalized;
+                        }
+                        model_headers = model.object.get("headers");
+                        model_compat = model.object.get("compat");
                     }
-                    model_headers = model.object.get("headers");
-                    model_compat = model.object.get("compat");
                     if (model.object.get("maxTokens")) |tokens| model_max_tokens = try tokenLimit(tokens);
                     if (model.object.get("contextWindow")) |window| model_context_window = try contextWindowLimit(window);
                     if (model.object.get("cost")) |cost_val| model_cost = try parseCost(cost_val);
@@ -277,7 +287,7 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                 if (overrides_by_model != .object) return error.InvalidModelsConfig;
                 if (overrides_by_model.object.get(result.model)) |model_config| {
                     if (model_config != .object) return error.InvalidModelsConfig;
-                    override_headers = model_config.object.get("headers");
+                    if (!overrides.provider_scope) override_headers = model_config.object.get("headers");
                     override_compat = model_config.object.get("compat");
                     if (model_config.object.get("maxTokens")) |tokens| override_max_tokens = try tokenLimit(tokens);
                     if (model_config.object.get("contextWindow")) |window| override_context_window = try contextWindowLimit(window);
@@ -289,10 +299,11 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     try mergeExtraBodyLayer(allocator, &result.extra_body, model_config.object.get("extra_body"));
                 }
             }
-            const provider_headers_resolved = try resolveHeaders(allocator, env, provider_headers, null, null);
-            const model_headers_resolved = try resolveHeaders(allocator, env, null, override_headers, model_headers);
-            const configured_headers = try http_headers.merge(allocator, provider_headers_resolved, model_headers_resolved);
-            result.headers = if (auth_headers.len > 0) try http_headers.merge(allocator, auth_headers, configured_headers) else configured_headers;
+            provider_headers = try resolveHeaders(allocator, env, provider_headers_raw, null, null);
+            model_headers_resolved = if (overrides.provider_scope)
+                @as([]const std.http.Header, &.{})
+            else
+                try resolveHeaders(allocator, env, null, override_headers, model_headers);
             result.max_tokens = override_max_tokens orelse model_max_tokens orelse result.max_tokens;
             result.context_window = override_context_window orelse model_context_window orelse result.context_window;
             result.cost = override_cost orelse model_cost orelse result.cost;
@@ -303,56 +314,375 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
             }
             if (builtin_prov == null and entry.object.get("baseUrl") == null and effective_endpoint == null)
                 return error.MissingProviderEndpoint;
-        } else if (auth_headers.len > 0) {
-            result.headers = auth_headers;
         }
-    } else if (auth_headers.len > 0) {
-        result.headers = auth_headers;
     }
+    if (has_provider_entry and provider_binding == null) provider_binding = builtin_base_url;
+    if (has_provider_entry and model_binding == null) model_binding = provider_binding;
     if (!found_provider and effective_endpoint == null) return error.ProviderNotConfigured;
-    if (effective_endpoint) |endpoint| {
-        result.endpoint = endpoint;
+    var endpoint_explicit = configured_base_explicit or default_base_from_env != null;
+    if (effective_endpoint) |raw_endpoint| {
+        const normalized = try normalizeEndpoint(allocator, raw_endpoint, .endpoint);
+        result.endpoint = normalized;
+        result.base_endpoint = normalized;
         result.has_custom_endpoint = true;
+        endpoint_explicit = true;
     }
-    if (effective_api_key) |key| result.api_key = key;
-    try validateCredential(result.api_key);
     if (model_override) |model| result.model = model;
-    try validateModelId(result.model);
-    const base = std.mem.trimEnd(u8, result.endpoint, "/");
-    if (result.api == .gemini_generate_content) {
-        if (std.mem.indexOf(u8, base, ":streamGenerateContent") != null) {
-            result.endpoint = if (std.mem.indexOf(u8, base, "alt=sse") != null)
-                try allocator.dupe(u8, base)
-            else if (std.mem.indexOfScalar(u8, base, '?') != null)
-                try std.fmt.allocPrint(allocator, "{s}&alt=sse", .{base})
-            else
-                try std.fmt.allocPrint(allocator, "{s}?alt=sse", .{base});
-        } else {
-            const clean_model = if (std.mem.startsWith(u8, result.model, "models/")) result.model["models/".len..] else result.model;
-            result.endpoint = if (std.mem.endsWith(u8, base, "/models"))
-                try std.fmt.allocPrint(allocator, "{s}/{s}:streamGenerateContent?alt=sse", .{ base, clean_model })
-            else
-                try std.fmt.allocPrint(allocator, "{s}/models/{s}:streamGenerateContent?alt=sse", .{ base, clean_model });
+
+    // Every credential source is bound to the endpoint it was configured for.
+    // The final effective base endpoint decides which sources may attach;
+    // non-matching sources are stripped rather than retargeted.
+    var auth_headers: []const std.http.Header = &.{};
+    if (effective_api_key) |key| {
+        result.api_key = key;
+        if (builtin_prov != null) {
+            auth_headers = try oauth.providerRuntimeHeaders(allocator, provider, .{ .access = key });
         }
     } else {
-        const suffix = switch (result.api) {
-            .anthropic_messages => "/messages",
-            .openai_responses => "/responses",
-            .openai_completions => "/chat/completions",
-            .gemini_generate_content => unreachable,
-        };
-        result.endpoint = if (std.mem.endsWith(u8, base, suffix))
-            try allocator.dupe(u8, base)
-        else if (result.api == .anthropic_messages and !std.mem.endsWith(u8, base, "/v1"))
-            try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{base})
-        else
-            try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, suffix });
+        var selected = false;
+        if (configured_api_key) |key| {
+            if (provider_binding) |binding| {
+                if (try endpointMatchesApi(allocator, result.endpoint, binding, result.api, result.model)) {
+                    result.api_key = key;
+                    result.use_oauth_bearer = std.mem.startsWith(u8, key, "sk-ant-oat") or std.mem.startsWith(u8, key, "ya29.");
+                    selected = true;
+                }
+            }
+        }
+        if (!selected) {
+            if (builtin_prov != null) {
+                if (default_env_key) |env_key| {
+                    const env_bound_base = default_base_from_env orelse builtin_base_url.?;
+                    if (try endpointMatchesApi(allocator, result.endpoint, env_bound_base, result.api, result.model)) {
+                        result.api_key = env_key;
+                        auth_headers = try oauth.providerRuntimeHeaders(allocator, provider, .{ .access = env_key });
+                        selected = true;
+                    }
+                }
+            }
+        }
+        if (!selected) {
+            const resolved_auth_opt = oauth.resolveValidCredential(allocator, io, env, provider, overrides.allow_auth_refresh) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => null,
+            };
+            if (resolved_auth_opt) |resolved_auth| {
+                var credential_endpoint: ?[]const u8 = null;
+                var legacy_unbound = false;
+                if (resolved_auth.endpoint_override) |raw_ep| {
+                    const normalized = try normalizeEndpoint(allocator, raw_ep, .base_url);
+                    credential_endpoint = normalized;
+                    if (!endpoint_explicit) {
+                        result.endpoint = normalized;
+                        result.base_endpoint = normalized;
+                        result.has_custom_endpoint = true;
+                    }
+                } else if (builtin_prov != null) {
+                    credential_endpoint = builtin_base_url;
+                } else if (has_provider_entry and provider_binding != null) {
+                    // Pre-endpoint-binding custom provider credentials (v0.6.5)
+                    // follow the same models.json provider's declared baseUrl,
+                    // never an env-injected provider replacement.
+                    if (!try providerDeclaredInEnvModels(allocator, env, provider)) {
+                        credential_endpoint = provider_binding;
+                        legacy_unbound = true;
+                    }
+                }
+                if (credential_endpoint) |cred_endpoint| {
+                    if (try endpointMatchesApi(allocator, result.endpoint, cred_endpoint, result.api, result.model)) {
+                        result.api_key = resolved_auth.token;
+                        result.use_oauth_bearer = resolved_auth.is_oauth;
+                        auth_headers = resolved_auth.extra_headers;
+                        if (resolved_auth.endpoint_override == null) {
+                            // Persist the confirmed binding so a later endpoint
+                            // change cannot retarget this legacy credential.
+                            const bind_endpoint = if (legacy_unbound) provider_binding.? else cred_endpoint;
+                            _ = oauth.bindCredentialEndpoint(allocator, io, env, provider, bind_endpoint) catch |err| switch (err) {
+                                error.OutOfMemory => return err,
+                                else => {},
+                            };
+                        }
+                    }
+                }
+            }
+        }
     }
+    const provider_endpoint_matches = if (provider_binding) |binding| try endpointMatchesApi(allocator, result.endpoint, binding, result.api, result.model) else false;
+    const model_endpoint_matches = if (model_binding) |binding| try endpointMatchesApi(allocator, result.endpoint, binding, result.api, result.model) else false;
+    const bound_provider_headers = if (provider_endpoint_matches) provider_headers else @as([]const std.http.Header, &.{});
+    const bound_model_headers = if (model_endpoint_matches) model_headers_resolved else @as([]const std.http.Header, &.{});
+    const configured_headers = try http_headers.merge(allocator, bound_provider_headers, bound_model_headers);
+    result.headers = if (auth_headers.len > 0)
+        (if (configured_headers.len > 0) try http_headers.merge(allocator, auth_headers, configured_headers) else auth_headers)
+    else
+        configured_headers;
+    try validateCredential(result.api_key);
+    try validateModelId(result.model);
+    result.base_endpoint = result.endpoint;
+    result.endpoint = try resolveApiEndpoint(allocator, result.endpoint, result.api, result.model);
     result.provider = try allocator.dupe(u8, result.provider);
     result.model = try allocator.dupe(u8, result.model);
     result.api_key = try allocator.dupe(u8, result.api_key);
     return result;
 }
+/// Complete a base URL or full API endpoint into the URL actually requested.
+/// Idempotent so base and already-complete spellings compare equal.
+fn resolveApiEndpoint(allocator: std.mem.Allocator, base: []const u8, api: Api, model: []const u8) ![]const u8 {
+    if (api == .gemini_generate_content) {
+        if (std.mem.indexOf(u8, base, ":streamGenerateContent") != null) {
+            return if (std.mem.indexOf(u8, base, "alt=sse") != null)
+                try allocator.dupe(u8, base)
+            else if (std.mem.indexOfScalar(u8, base, '?') != null)
+                try std.fmt.allocPrint(allocator, "{s}&alt=sse", .{base})
+            else
+                try std.fmt.allocPrint(allocator, "{s}?alt=sse", .{base});
+        }
+        const clean_model = if (std.mem.startsWith(u8, model, "models/")) model["models/".len..] else model;
+        return if (std.mem.endsWith(u8, base, "/models"))
+            try std.fmt.allocPrint(allocator, "{s}/{s}:streamGenerateContent?alt=sse", .{ base, clean_model })
+        else
+            try std.fmt.allocPrint(allocator, "{s}/models/{s}:streamGenerateContent?alt=sse", .{ base, clean_model });
+    }
+    const suffix = switch (api) {
+        .anthropic_messages => "/messages",
+        .openai_responses => "/responses",
+        .openai_completions => "/chat/completions",
+        .gemini_generate_content => unreachable,
+    };
+    if (endpointPathEndsWith(base, suffix)) return try allocator.dupe(u8, base);
+    if (api == .anthropic_messages and !endpointPathEndsWith(base, "/v1"))
+        return try appendEndpointSuffix(allocator, base, "/v1/messages");
+    return try appendEndpointSuffix(allocator, base, suffix);
+}
+
+fn endpointMatchesApi(allocator: std.mem.Allocator, effective: []const u8, binding: []const u8, api: Api, model: []const u8) !bool {
+    const effective_final = try resolveApiEndpoint(allocator, effective, api, model);
+    const binding_final = try resolveApiEndpoint(allocator, binding, api, model);
+    return endpointsMatch(effective_final, binding_final);
+}
+
+/// Whether ZPI_MODELS_JSON replaces/declares this provider. Env-injected
+/// providers are a separate source and cannot inherit legacy unbound keys.
+fn providerDeclaredInEnvModels(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, provider: []const u8) !bool {
+    const raw = env.get("ZPI_MODELS_JSON") orelse return false;
+    const env_providers = parseModelsEnvProviders(allocator, raw) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return true,
+    };
+    return env_providers.object.get(provider) != null;
+}
+
+const EndpointParts = struct {
+    scheme: []const u8,
+    userinfo: []const u8,
+    host: []const u8,
+    port: []const u8,
+    path: []const u8,
+    query: []const u8,
+    fragment: []const u8,
+    has_query: bool,
+    has_fragment: bool,
+};
+
+const EndpointKind = enum { base_url, endpoint };
+
+fn parseEndpointUrl(url: []const u8) ?EndpointParts {
+    if (url.len == 0 or std.mem.indexOfAny(u8, url, "\x00\r\n") != null) return null;
+    const sep = std.mem.indexOf(u8, url, "://") orelse return null;
+    const scheme = url[0..sep];
+    if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return null;
+    for (scheme[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
+    const after = url[sep + 3 ..];
+    const auth_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    const authority = after[0..auth_end];
+    if (authority.len == 0) return null;
+    var userinfo: []const u8 = "";
+    var hostport = authority;
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        userinfo = authority[0..at];
+        hostport = authority[at + 1 ..];
+    }
+    if (hostport.len == 0) return null;
+    var host = hostport;
+    var port: []const u8 = "";
+    if (hostport[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, hostport, ']') orelse return null;
+        host = hostport[0 .. close + 1];
+        const tail = hostport[close + 1 ..];
+        if (tail.len > 0) {
+            if (tail[0] != ':') return null;
+            port = tail[1..];
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |colon| {
+        host = hostport[0..colon];
+        port = hostport[colon + 1 ..];
+    }
+    if (host.len == 0) return null;
+    var rest = after[auth_end..];
+    var fragment: []const u8 = "";
+    var has_fragment = false;
+    var query: []const u8 = "";
+    var has_query = false;
+    if (std.mem.indexOfScalar(u8, rest, '#')) |hash| {
+        has_fragment = true;
+        fragment = rest[hash + 1 ..];
+        rest = rest[0..hash];
+    }
+    if (std.mem.indexOfScalar(u8, rest, '?')) |q| {
+        has_query = true;
+        query = rest[q + 1 ..];
+        rest = rest[0..q];
+    }
+    return .{
+        .scheme = scheme,
+        .userinfo = userinfo,
+        .host = host,
+        .port = port,
+        .path = std.mem.trimEnd(u8, rest, "/"),
+        .query = query,
+        .fragment = fragment,
+        .has_query = has_query,
+        .has_fragment = has_fragment,
+    };
+}
+
+fn defaultEndpointPort(scheme: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(scheme, "http")) return "80";
+    if (std.ascii.eqlIgnoreCase(scheme, "https")) return "443";
+    return "";
+}
+
+fn endpointPortsMatch(left: EndpointParts, right: EndpointParts) bool {
+    const a = if (left.port.len > 0) left.port else defaultEndpointPort(left.scheme);
+    const b = if (right.port.len > 0) right.port else defaultEndpointPort(right.scheme);
+    if (a.len == 0 or b.len == 0) return std.mem.eql(u8, a, b);
+    const na = std.fmt.parseInt(u16, a, 10) catch return std.mem.eql(u8, a, b);
+    const nb = std.fmt.parseInt(u16, b, 10) catch return std.mem.eql(u8, a, b);
+    return na == nb;
+}
+
+fn validatesHttpBase(p: EndpointParts, kind: EndpointKind) !void {
+    const err: anyerror = if (kind == .base_url) error.InvalidBaseUrl else error.InvalidEndpoint;
+    if (!std.ascii.eqlIgnoreCase(p.scheme, "http") and !std.ascii.eqlIgnoreCase(p.scheme, "https")) return err;
+    if (p.has_fragment) return err;
+    if (kind == .base_url and p.has_query) return err;
+    if (p.port.len > 0) _ = std.fmt.parseInt(u16, p.port, 10) catch return err;
+}
+
+fn validateBaseUrl(raw: []const u8) !void {
+    const parts = parseEndpointUrl(raw) orelse return error.InvalidBaseUrl;
+    try validatesHttpBase(parts, .base_url);
+}
+
+fn validateProviderBaseUrls(providers: std.json.Value) !void {
+    if (providers != .object) return;
+    var it = providers.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object) continue;
+        if (entry.value_ptr.object.get("baseUrl")) |base| {
+            if (base == .string) try validateBaseUrl(base.string);
+        }
+        if (entry.value_ptr.object.get("models")) |models| {
+            if (models != .array) continue;
+            for (models.array.items) |model| {
+                if (model != .object) continue;
+                if (model.object.get("baseUrl")) |base| {
+                    if (base == .string) try validateBaseUrl(base.string);
+                }
+            }
+        }
+    }
+}
+
+/// Normalize a base URL or endpoint: lowercase scheme/host, drop the default
+/// port, and trim trailing path slashes. Base URLs reject query and fragment
+/// suffixes; endpoints allow a query (e.g. Gemini `?alt=sse`) but not a fragment.
+fn normalizeEndpoint(allocator: std.mem.Allocator, raw: []const u8, kind: EndpointKind) ![]const u8 {
+    const parts = parseEndpointUrl(raw) orelse return if (kind == .base_url) error.InvalidBaseUrl else error.InvalidEndpoint;
+    try validatesHttpBase(parts, kind);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (parts.scheme) |c| try out.append(allocator, std.ascii.toLower(c));
+    try out.appendSlice(allocator, "://");
+    if (parts.userinfo.len > 0) {
+        try out.appendSlice(allocator, parts.userinfo);
+        try out.append(allocator, '@');
+    }
+    for (parts.host) |c| try out.append(allocator, std.ascii.toLower(c));
+    if (parts.port.len > 0) {
+        const port_num = std.fmt.parseInt(u16, parts.port, 10) catch return if (kind == .base_url) error.InvalidBaseUrl else error.InvalidEndpoint;
+        const default_port: u16 = if (std.ascii.eqlIgnoreCase(parts.scheme, "http")) 80 else 443;
+        if (port_num != default_port) {
+            try out.append(allocator, ':');
+            var port_buf: [8]u8 = undefined;
+            const port_text = try std.fmt.bufPrint(&port_buf, "{d}", .{port_num});
+            try out.appendSlice(allocator, port_text);
+        }
+    }
+    try out.appendSlice(allocator, parts.path);
+    if (kind == .endpoint and parts.has_query) {
+        try out.append(allocator, '?');
+        try out.appendSlice(allocator, parts.query);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Normalize and validate a provider base URL for storage in models.json and
+/// auth.json so stored credentials bind to the exact endpoint they target.
+pub fn normalizeBaseUrl(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    return normalizeEndpoint(allocator, raw, .base_url);
+}
+
+/// Endpoint safe for prompts and diagnostics: drops userinfo, query and
+/// fragment so embedded credentials or tokens never reach output streams.
+pub fn redactEndpoint(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const parts = parseEndpointUrl(raw) orelse return allocator.dupe(u8, "<redacted>");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, parts.scheme);
+    try out.appendSlice(allocator, "://");
+    try out.appendSlice(allocator, parts.host);
+    if (parts.port.len > 0) {
+        try out.append(allocator, ':');
+        try out.appendSlice(allocator, parts.port);
+    }
+    try out.appendSlice(allocator, parts.path);
+    return out.toOwnedSlice(allocator);
+}
+
+fn endpointSplitQuery(url: []const u8) struct { path: []const u8, query: ?[]const u8 } {
+    if (std.mem.indexOfScalar(u8, url, '?')) |q| return .{ .path = url[0..q], .query = url[q..] };
+    return .{ .path = url, .query = null };
+}
+
+fn endpointPathEndsWith(url: []const u8, suffix: []const u8) bool {
+    return std.mem.endsWith(u8, endpointSplitQuery(url).path, suffix);
+}
+
+fn appendEndpointSuffix(allocator: std.mem.Allocator, url: []const u8, suffix: []const u8) ![]const u8 {
+    const split = endpointSplitQuery(url);
+    if (split.query) |query| return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ split.path, suffix, query });
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ split.path, suffix });
+}
+
+/// Compare endpoints by URL semantics: scheme and host are case-insensitive,
+/// default ports are equivalent to an omitted port, and trailing path slashes
+/// are ignored. Path, query (including an empty `?`) and fragment must match
+/// exactly; callers reject query/fragment on base URLs before matching.
+fn endpointsMatch(a: []const u8, b: []const u8) bool {
+    const left = parseEndpointUrl(a) orelse return false;
+    const right = parseEndpointUrl(b) orelse return false;
+    return std.ascii.eqlIgnoreCase(left.scheme, right.scheme) and
+        std.mem.eql(u8, left.userinfo, right.userinfo) and
+        std.ascii.eqlIgnoreCase(left.host, right.host) and
+        endpointPortsMatch(left, right) and
+        std.mem.eql(u8, left.path, right.path) and
+        left.has_query == right.has_query and
+        std.mem.eql(u8, left.query, right.query) and
+        left.has_fragment == right.has_fragment and
+        std.mem.eql(u8, left.fragment, right.fragment);
+}
+
 fn parseCostNumber(value: std.json.Value) !f64 {
     const num: f64 = switch (value) {
         .integer => |n| @floatFromInt(n),
@@ -485,6 +815,11 @@ fn cloneJsonValue(a: std.mem.Allocator, value: std.json.Value, depth: usize) !st
 const ModelRoute = struct { provider: []const u8, model: []const u8 };
 const max_models_json_bytes: usize = 4 * 1024 * 1024;
 
+/// Merged provider map (models file plus `ZPI_MODELS_JSON`), with identifiers validated.
+pub fn loadProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) !?std.json.Value {
+    return try loadProvidersObject(allocator, io, env, models_file_override);
+}
+
 fn loadProvidersObject(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) !?std.json.Value {
     const file_providers: ?std.json.Value = blk: {
         const path = try modelsFilePath(allocator, env, models_file_override);
@@ -495,13 +830,65 @@ fn loadProvidersObject(allocator: std.mem.Allocator, io: std.Io, env: *const std
             };
             const normalized = try models_json.normalize(allocator, text);
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false });
-            break :blk try objectField(parsed.value, "providers");
+            const providers = try objectField(parsed.value, "providers");
+            try validateProviderIdentifiers(providers, error.InvalidModelsConfig);
+            try validateProviderBaseUrls(providers);
+            break :blk providers;
         }
         break :blk null;
     };
     const raw = env.get("ZPI_MODELS_JSON") orelse return file_providers;
     const env_providers = try parseModelsEnvProviders(allocator, raw);
+    try validateProviderBaseUrls(env_providers);
     return try mergeProviders(allocator, file_providers, env_providers);
+}
+
+/// Unicode General Category Cf: invisible format controls, including BiDi
+/// overrides/isolates and LRM/RLM/ALM, that can spoof terminal output.
+fn isFormatControl(cp: u21) bool {
+    return switch (cp) {
+        0x00ad, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0xfeff, 0x110bd, 0x110cd, 0xe0001 => true,
+        0x0600...0x0605,
+        0x0890...0x0891,
+        0x200b...0x200f,
+        0x202a...0x202e,
+        0x2060...0x2064,
+        0x2066...0x206f,
+        0xfff9...0xfffb,
+        0x13430...0x1343f,
+        0x1bca0...0x1bca3,
+        0x1d173...0x1d17a,
+        0xe0020...0xe007f,
+        => true,
+        else => false,
+    };
+}
+
+pub fn isSafeIdentifier(text: []const u8) bool {
+    if (text.len == 0 or text.len > 256 or !std.unicode.utf8ValidateSlice(text)) return false;
+    const view = std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;
+        if (isFormatControl(cp)) return false;
+    }
+    return true;
+}
+
+pub fn validateProviderIdentifiers(providers: std.json.Value, err: anyerror) !void {
+    if (providers != .object) return err;
+    var it = providers.object.iterator();
+    while (it.next()) |entry| {
+        if (!isSafeIdentifier(entry.key_ptr.*)) return err;
+        if (entry.value_ptr.* != .object) continue;
+        const models = entry.value_ptr.object.get("models") orelse continue;
+        if (models != .array) continue;
+        for (models.array.items) |model| {
+            if (model != .object) continue;
+            const id = model.object.get("id") orelse continue;
+            if (id != .string or !isSafeIdentifier(id.string)) return err;
+        }
+    }
 }
 
 /// Inline provider configuration from the environment, same schema as
@@ -523,20 +910,22 @@ fn parseModelsEnvProviders(allocator: std.mem.Allocator, raw: []const u8) !std.j
     var it = providers.object.iterator();
     while (it.next()) |entry| {
         if (entry.value_ptr.* != .object) return error.InvalidModelsEnvJson;
+        if (!isSafeIdentifier(entry.key_ptr.*)) return error.InvalidModelsEnvJson;
         const models = entry.value_ptr.object.get("models") orelse continue;
         if (models != .array) return error.InvalidModelsEnvJson;
         for (models.array.items) |model| {
             if (model != .object) return error.InvalidModelsEnvJson;
             const id = model.object.get("id") orelse return error.InvalidModelsEnvJson;
-            if (id != .string or id.string.len == 0) return error.InvalidModelsEnvJson;
+            if (id != .string or !isSafeIdentifier(id.string)) return error.InvalidModelsEnvJson;
         }
     }
     return providers;
 }
 
-/// Merge env providers into file providers: different providers coexist,
-/// same-name provider fields override, and same-provider models merge by id
-/// (env replaces a model with the same id, otherwise appends).
+/// ZPI_MODELS_JSON providers replace same-name providers from the models file
+/// as a whole; differently named providers from either source coexist. Fields
+/// and model arrays are never merged across sources, so env-supplied endpoints
+/// cannot inherit file credentials, headers, or models.
 fn mergeProviders(allocator: std.mem.Allocator, file: ?std.json.Value, env_providers: std.json.Value) !std.json.Value {
     var merged: std.json.ObjectMap = .empty;
     if (file) |file_value| {
@@ -548,64 +937,9 @@ fn mergeProviders(allocator: std.mem.Allocator, file: ?std.json.Value, env_provi
     }
     var it = env_providers.object.iterator();
     while (it.next()) |entry| {
-        const key = try allocator.dupe(u8, entry.key_ptr.*);
-        if (merged.getPtr(key)) |existing| {
-            if (existing.* == .object and entry.value_ptr.* == .object) {
-                existing.* = .{ .object = try mergeProviderObject(allocator, existing.object, entry.value_ptr.object) };
-            } else {
-                existing.* = entry.value_ptr.*;
-            }
-        } else {
-            try merged.put(allocator, key, entry.value_ptr.*);
-        }
+        try merged.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.*);
     }
     return .{ .object = merged };
-}
-
-fn mergeProviderObject(allocator: std.mem.Allocator, base: std.json.ObjectMap, override: std.json.ObjectMap) !std.json.ObjectMap {
-    var result: std.json.ObjectMap = .empty;
-    var it = base.iterator();
-    while (it.next()) |entry| {
-        try result.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.*);
-    }
-    var oit = override.iterator();
-    while (oit.next()) |entry| {
-        const key = try allocator.dupe(u8, entry.key_ptr.*);
-        if (std.mem.eql(u8, entry.key_ptr.*, "models")) {
-            if (result.getPtr(key)) |existing_models| {
-                if (existing_models.* == .array and entry.value_ptr.* == .array) {
-                    existing_models.* = .{ .array = try mergeModelsArray(allocator, existing_models.array, entry.value_ptr.array) };
-                } else {
-                    existing_models.* = entry.value_ptr.*;
-                }
-            } else {
-                try result.put(allocator, key, entry.value_ptr.*);
-            }
-        } else {
-            try result.put(allocator, key, entry.value_ptr.*);
-        }
-    }
-    return result;
-}
-
-fn mergeModelsArray(allocator: std.mem.Allocator, base: std.json.Array, override: std.json.Array) !std.json.Array {
-    var result: std.json.Array = .init(allocator);
-    for (base.items) |item| try result.append(item);
-    for (override.items) |incoming| {
-        const incoming_id = incoming.object.get("id").?.string;
-        var replaced = false;
-        for (result.items) |*existing| {
-            if (existing.* != .object) continue;
-            const existing_id = existing.object.get("id") orelse continue;
-            if (existing_id == .string and std.mem.eql(u8, existing_id.string, incoming_id)) {
-                existing.* = incoming;
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced) try result.append(incoming);
-    }
-    return result;
 }
 
 pub const ListModelsOptions = struct {
@@ -1905,7 +2239,7 @@ test "ZPI_MODELS_JSON alone provides providers and interpolates credentials" {
     try std.testing.expect(saw_inline);
 }
 
-test "ZPI_MODELS_JSON merges with the models file by provider fields and model ids" {
+test "ZPI_MODELS_JSON replaces same-name providers and keeps other providers" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -1916,12 +2250,12 @@ test "ZPI_MODELS_JSON merges with the models file by provider fields and model i
     try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
     try env.put("FIXTURE_ENV_KEY", "merged-secret");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
-        \\{"providers":{"shared":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-Old":"file","X-Keep":"file"},"models":[{"id":"m1","contextWindow":1000,"maxTokens":1000},{"id":"file-only"}]},"fileonly":{"api":"openai-completions","baseUrl":"http://127.0.0.1:8/v1","models":[{"id":"f"}]}}}
+        \\{"providers":{"shared":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-Old":"file","X-Keep":"file"},"models":[{"id":"m1","contextWindow":1000,"maxTokens":1000},{"id":"file-only"}]},"fileonly":{"api":"openai-completions","baseUrl":"http://127.0.0.1:8/v1","apiKey":"fileonly-key","models":[{"id":"f"}]}}}
     });
-    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:7/v1\",\"apiKey\":\"${FIXTURE_ENV_KEY}\",\"headers\":{\"X-New\":\"env\"},\"models\":[{\"id\":\"m1\",\"contextWindow\":2000,\"maxTokens\":3000},{\"id\":\"env-only\"}]},\"envonly\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:6/v1\",\"models\":[{\"id\":\"e\"}]}}}");
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:7/v1\",\"apiKey\":\"${FIXTURE_ENV_KEY}\",\"headers\":{\"X-New\":\"env\"},\"models\":[{\"id\":\"m1\",\"contextWindow\":2000,\"maxTokens\":3000},{\"id\":\"env-only\"}]},\"envonly\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:6/v1\",\"models\":[{\"id\":\"e\"}]}}}");
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
 
-    // Same-name provider: env fields override, headers replace, models merge by id.
+    // Same-name provider: the env entry replaces the whole file provider (fields, models, headers).
     const m1 = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
     try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", m1.endpoint);
     try std.testing.expectEqualStrings("merged-secret", m1.api_key);
@@ -1931,13 +2265,14 @@ test "ZPI_MODELS_JSON merges with the models file by provider fields and model i
     try std.testing.expect(http_headers.get(m1.headers, "x-old") == null);
     try std.testing.expect(http_headers.get(m1.headers, "x-keep") == null);
 
-    const file_only = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "file-only", .models_file = path });
-    try std.testing.expectEqualStrings("file-only", file_only.model);
-    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", file_only.endpoint);
     const env_only = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "env-only", .models_file = path });
     try std.testing.expectEqualStrings("env-only", env_only.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", env_only.endpoint);
+
+    // Different-name providers coexist and keep their own fields and credentials.
     const kept = try load(a, std.testing.io, &env, .{ .provider = "fileonly", .model = "f", .models_file = path });
     try std.testing.expectEqualStrings("http://127.0.0.1:8/v1/chat/completions", kept.endpoint);
+    try std.testing.expectEqualStrings("fileonly-key", kept.api_key);
     const added = try load(a, std.testing.io, &env, .{ .provider = "envonly", .model = "e", .models_file = path });
     try std.testing.expectEqualStrings("http://127.0.0.1:6/v1/chat/completions", added.endpoint);
 
@@ -1950,7 +2285,7 @@ test "ZPI_MODELS_JSON merges with the models file by provider fields and model i
         if (std.mem.eql(u8, choice.provider, "shared") and std.mem.eql(u8, choice.id, "env-only")) saw_env_only = true;
         if (std.mem.eql(u8, choice.provider, "envonly") and std.mem.eql(u8, choice.id, "e")) saw_envonly = true;
     }
-    try std.testing.expect(saw_file_only and saw_env_only and saw_envonly);
+    try std.testing.expect(!saw_file_only and saw_env_only and saw_envonly);
 }
 
 test "ZPI_MODELS_JSON rejects malformed oversized and structurally invalid values" {
@@ -1985,7 +2320,7 @@ test "ZPI_MODELS_JSON rejects malformed oversized and structurally invalid value
     try std.testing.expectError(error.ModelsEnvJsonTooLarge, load(a, std.testing.io, &env, .{ .provider = "x" }));
 }
 
-test "ZPI_MODELS_JSON merges into the file selected by precedence" {
+test "ZPI_MODELS_JSON coexists with the file selected by precedence" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -2016,4 +2351,822 @@ test "ZPI_MODELS_JSON merges into the file selected by precedence" {
     try std.testing.expectEqualStrings("env-file", from_env.api_key);
     const env_extra = try load(a, std.testing.io, &env, .{ .provider = "extra", .model = "e" });
     try std.testing.expectEqualStrings("http://127.0.0.1:4/v1/chat/completions", env_extra.endpoint);
+}
+
+test "ZPI_MODELS_JSON replaces same-name provider without inheriting file credentials" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"shared":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-Old":"file"},"models":[{"id":"m1","headers":{"X-Model-Old":"file"}},{"id":"keep","headers":{"X-Keep-Old":"file"},"maxTokens":1111}],"modelOverrides":{"keep":{"headers":{"X-Override-Old":"file"},"maxTokens":1234}}}}}
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+
+    // File-only behavior is unchanged.
+    const file_only = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "keep", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", file_only.endpoint);
+    try std.testing.expectEqualStrings("file-key", file_only.api_key);
+    try std.testing.expectEqualStrings("file", http_headers.get(file_only.headers, "x-old").?);
+    try std.testing.expectEqualStrings("file", http_headers.get(file_only.headers, "x-keep-old").?);
+    try std.testing.expectEqualStrings("file", http_headers.get(file_only.headers, "x-override-old").?);
+    const file_only_m1 = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("file", http_headers.get(file_only_m1.headers, "x-model-old").?);
+
+    // Even an equivalent baseUrl does not inherit file credentials: the whole provider is replaced.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"HTTP://127.0.0.1:9/v1/\",\"models\":[{\"id\":\"m1\"}]}}}");
+    const same_url = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", same_url.endpoint);
+    try std.testing.expectEqualStrings("", same_url.api_key);
+    try std.testing.expectEqual(@as(usize, 0), same_url.headers.len);
+    const removed_keep = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "keep", .models_file = path });
+    try std.testing.expectEqual(@as(u32, 16384), removed_keep.max_tokens);
+    try std.testing.expectEqual(@as(usize, 0), removed_keep.headers.len);
+
+    // Env-supplied apiKey works; file headers and overrides do not carry over.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:7/v1\",\"apiKey\":\"env-key\",\"models\":[{\"id\":\"m1\",\"contextWindow\":2000}]}}}");
+    const m1 = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", m1.endpoint);
+    try std.testing.expectEqualStrings("env-key", m1.api_key);
+    try std.testing.expectEqual(@as(usize, 0), m1.headers.len);
+    try std.testing.expectEqual(@as(u32, 2000), m1.context_window);
+    try std.testing.expectEqual(@as(u32, 16384), m1.max_tokens);
+
+    // Env-supplied headers work; the stale file apiKey is absent.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:7/v1\",\"headers\":{\"X-New\":\"env\"}}}}");
+    const headers_only = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "keep", .models_file = path });
+    try std.testing.expectEqualStrings("", headers_only.api_key);
+    try std.testing.expectEqual(@as(usize, 1), headers_only.headers.len);
+    try std.testing.expectEqualStrings("env", http_headers.get(headers_only.headers, "x-new").?);
+    try std.testing.expect(http_headers.get(headers_only.headers, "x-old") == null);
+
+    // An env model-level baseUrl is used for that model with env-bound headers only.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"m1\",\"baseUrl\":\"http://127.0.0.1:5/v1\",\"headers\":{\"X-Env-Model\":\"env\"}}]}}}");
+    const model_url = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:5/v1/chat/completions", model_url.endpoint);
+    try std.testing.expectEqualStrings("", model_url.api_key);
+    try std.testing.expectEqual(@as(usize, 1), model_url.headers.len);
+    try std.testing.expectEqualStrings("env", http_headers.get(model_url.headers, "x-env-model").?);
+    try std.testing.expect(http_headers.get(model_url.headers, "x-model-old") == null);
+}
+
+test "configured provider names and model ids reject control and bidi characters" {
+    var env_a = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_a.deinit();
+    var env_file = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_file.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try env_a.put("HOME", home);
+    try env_file.put("HOME", home);
+
+    const bad_provider_json = [_][]const u8{
+        "{\"providers\":{\"bad\\nname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u001b[31mname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\tname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u202ename\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u200ename\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u200fname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u061cname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u206aname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"bad\\u206fname\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\"}]}}}",
+    };
+    for (bad_provider_json) |raw| {
+        try env_a.put("ZPI_MODELS_JSON", raw);
+        try std.testing.expectError(error.InvalidModelsEnvJson, load(a, std.testing.io, &env_a, .{ .provider = "x" }));
+    }
+    const bad_model_json = [_][]const u8{
+        "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\\u001b[2J\"}]}}}",
+        "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\\n\\u001b\"}]}}}",
+        "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\\u0085x\"}]}}}",
+        "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\\u200ex\"}]}}}",
+        "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\\u061cx\"}]}}}",
+        "{\"providers\":{\"p\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"models\":[{\"id\":\"m\\u206bx\"}]}}}",
+    };
+    for (bad_model_json) |raw| {
+        try env_a.put("ZPI_MODELS_JSON", raw);
+        try std.testing.expectError(error.InvalidModelsEnvJson, load(a, std.testing.io, &env_a, .{ .provider = "p" }));
+    }
+
+    // The same checks apply to models.json providers and models.
+    for (bad_provider_json) |raw_provider| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = raw_provider });
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+        try std.testing.expectError(error.InvalidModelsConfig, load(a, std.testing.io, &env_file, .{ .provider = "x", .models_file = path }));
+        try std.testing.expectError(error.InvalidModelsConfig, listModels(a, std.testing.io, &env_file, path));
+    }
+    for (bad_model_json) |raw_model| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = raw_model });
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+        try std.testing.expectError(error.InvalidModelsConfig, load(a, std.testing.io, &env_file, .{ .provider = "p", .models_file = path }));
+        try std.testing.expectError(error.InvalidModelsConfig, listModels(a, std.testing.io, &env_file, path));
+    }
+    const bad_file_provider =
+        \\{"providers":{"bad\u001bname":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","models":[{"id":"m"}]}}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = bad_file_provider });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    try std.testing.expectError(error.InvalidModelsConfig, load(a, std.testing.io, &env_file, .{ .provider = "x", .models_file = path }));
+    try std.testing.expectError(error.InvalidModelsConfig, listModels(a, std.testing.io, &env_file, path));
+}
+
+test "safe identifiers reject unicode format controls and accept ordinary ids" {
+    try std.testing.expect(isSafeIdentifier("openai"));
+    try std.testing.expect(isSafeIdentifier("my-relay_1.2"));
+    try std.testing.expect(isSafeIdentifier("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(isSafeIdentifier("qwen2.5:32b"));
+    try std.testing.expect(isSafeIdentifier("供应商"));
+    try std.testing.expect(!isSafeIdentifier(""));
+    try std.testing.expect(!isSafeIdentifier("a\nb"));
+    try std.testing.expect(!isSafeIdentifier("a\x1bb"));
+    try std.testing.expect(!isSafeIdentifier("a\x7fb"));
+    try std.testing.expect(!isSafeIdentifier("a\u{85}b"));
+    // One representative code point from every Unicode Cf range.
+    const format_controls = [_]u21{
+        0x00ad,  0x0600,  0x0605,  0x061c,  0x06dd,  0x070f,  0x0890,  0x0891,  0x08e2,  0x180e,
+        0x200b,  0x200d,  0x200e,  0x200f,  0x202a,  0x202e,  0x2060,  0x2064,  0x2066,  0x2069,
+        0x206a,  0x206f,  0xfeff,  0xfff9,  0xfffb,  0x110bd, 0x110cd, 0x13430, 0x1343f, 0x1bca0,
+        0x1bca3, 0x1d173, 0x1d17a, 0xe0001, 0xe0020, 0xe007f,
+    };
+    for (format_controls) |cp| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &buf);
+        var text_buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "bad{s}name", .{buf[0..n]});
+        try std.testing.expect(!isSafeIdentifier(text));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "models.json",
+        .data =
+        \\{"providers":{
+        \\  "my-relay_1.2":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","models":[{"id":"models/gpt-4o-mini"},{"id":"qwen2.5:32b"},{"id":"模型-v1"}]},
+        \\  "供应商":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","models":[{"id":"m"}]}
+        \\}}
+        ,
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    const relay = try load(a, std.testing.io, &env, .{ .provider = "my-relay_1.2", .model = "models/gpt-4o-mini", .models_file = path });
+    try std.testing.expectEqualStrings("my-relay_1.2", relay.provider);
+    try std.testing.expectEqualStrings("models/gpt-4o-mini", relay.model);
+    const tagged = try load(a, std.testing.io, &env, .{ .provider = "my-relay_1.2", .model = "qwen2.5:32b", .models_file = path });
+    try std.testing.expectEqualStrings("qwen2.5:32b", tagged.model);
+    const cjk = try load(a, std.testing.io, &env, .{ .provider = "供应商", .model = "m", .models_file = path });
+    try std.testing.expectEqualStrings("供应商", cjk.provider);
+    const listed = try listModels(a, std.testing.io, &env, path);
+    try std.testing.expect(listed.len >= 4);
+}
+
+test "implicit env and auth.json credentials stay bound to their endpoint" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+
+    // Default endpoint keeps the built-in env key.
+    try env.put("OPENAI_API_KEY", "env-openai-key");
+    const default_ep = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("https://api.openai.com/v1/chat/completions", default_ep.endpoint);
+    try std.testing.expectEqualStrings("env-openai-key", default_ep.api_key);
+
+    // Trailing slash on the same base URL is still the same endpoint.
+    try env.put("OPENAI_BASE_URL", "https://api.openai.com/v1/");
+    const same_ep = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("env-openai-key", same_ep.api_key);
+
+    // Env base URL and env key are one source, so the env key follows the env base.
+    try env.put("OPENAI_BASE_URL", "https://new-domain.example/v1");
+    const changed_ep = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("https://new-domain.example/v1/chat/completions", changed_ep.endpoint);
+    try std.testing.expectEqualStrings("env-openai-key", changed_ep.api_key);
+    try std.testing.expectEqual(@as(usize, 0), changed_ep.headers.len);
+
+    // ZPI_MODELS_JSON overriding a built-in endpoint without a new key also drops it.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"openai\":{\"baseUrl\":\"https://json-domain.example/v1\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+    const json_ep = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("https://json-domain.example/v1/chat/completions", json_ep.endpoint);
+    try std.testing.expectEqualStrings("", json_ep.api_key);
+    try std.testing.expectEqual(@as(usize, 0), json_ep.headers.len);
+
+    // The same provider entry supplying a new key keeps it.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"openai\":{\"baseUrl\":\"https://json-domain.example/v1\",\"apiKey\":\"json-key\",\"models\":[{\"id\":\"gpt-4o-mini\"}]}}}");
+    const json_key_ep = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("json-key", json_key_ep.api_key);
+
+    // auth.json credentials are stripped when env redirects the endpoint, and kept at their bound endpoint.
+    var env_auth = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_auth.deinit();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try env_auth.put("HOME", home);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"auth-openai-key"},"openai-codex":{"type":"oauth","access":"auth-codex-token","expires":4102444800}}
+    });
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    try env_auth.put("ZPI_AUTH_FILE", auth_path);
+
+    const auth_default = try load(a, std.testing.io, &env_auth, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("auth-openai-key", auth_default.api_key);
+
+    try env_auth.put("OPENAI_BASE_URL", "https://auth-domain.example/v1");
+    const auth_redirect = try load(a, std.testing.io, &env_auth, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("https://auth-domain.example/v1/chat/completions", auth_redirect.endpoint);
+    try std.testing.expectEqualStrings("", auth_redirect.api_key);
+
+    const codex_default = try load(a, std.testing.io, &env_auth, .{ .provider = "openai-codex", .model = "gpt-5.3-codex" });
+    try std.testing.expectEqualStrings("auth-codex-token", codex_default.api_key);
+    try std.testing.expect(http_headers.get(codex_default.headers, "openai-beta") != null);
+    try env_auth.put("OPENAI_CODEX_BASE_URL", "https://codex-domain.example/responses");
+    const codex_redirect = try load(a, std.testing.io, &env_auth, .{ .provider = "openai-codex", .model = "gpt-5.3-codex" });
+    try std.testing.expectEqualStrings("", codex_redirect.api_key);
+    try std.testing.expectEqual(@as(usize, 0), codex_redirect.headers.len);
+
+    // A stored credential endpoint allows the matching endpoint only.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"bound-key","endpoint":"https://bound.example/v1"}}
+    });
+    try env_auth.put("OPENAI_BASE_URL", "https://bound.example/v1");
+    const bound_ok = try load(a, std.testing.io, &env_auth, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("bound-key", bound_ok.api_key);
+    try env_auth.put("OPENAI_BASE_URL", "https://other.example/v1");
+    const bound_bad = try load(a, std.testing.io, &env_auth, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("", bound_bad.api_key);
+
+    // File-only provider credentials paired with their own baseUrl keep working.
+    var env_file = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_file.deinit();
+    try env_file.put("HOME", home);
+    try env_file.put("OPENAI_BASE_URL", "https://ignored-for-fixture.example/v1");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+    });
+    const models_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    const file_only = try load(a, std.testing.io, &env_file, .{ .provider = "fixture", .model = "m", .models_file = models_path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", file_only.endpoint);
+    try std.testing.expectEqualStrings("file-key", file_only.api_key);
+}
+
+test "env base URLs keep env provider keys on the same env source" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var env_no_key = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_no_key.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try env.put("HOME", home);
+    try env_no_key.put("HOME", home);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"old-openai-key"},"anthropic":{"type":"api_key","key":"old-anthropic-key"},"gemini":{"type":"api_key","key":"old-gemini-key"}}
+    });
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    try env.put("ZPI_AUTH_FILE", auth_path);
+    try env_no_key.put("ZPI_AUTH_FILE", auth_path);
+
+    try env.put("OPENAI_BASE_URL", "https://my-proxy.example/v1");
+    try env.put("OPENAI_API_KEY", "sk-proxy");
+    try env_no_key.put("OPENAI_BASE_URL", "https://my-proxy.example/v1");
+    try env.put("ANTHROPIC_BASE_URL", "https://anthropic-proxy.example");
+    try env.put("ANTHROPIC_API_KEY", "sk-ant-proxy");
+    try env_no_key.put("ANTHROPIC_BASE_URL", "https://anthropic-proxy.example");
+    try env.put("GEMINI_BASE_URL", "https://gemini-proxy.example/v1beta");
+    try env.put("GEMINI_API_KEY", "gemini-proxy-key");
+    try env_no_key.put("GEMINI_BASE_URL", "https://gemini-proxy.example/v1beta");
+
+    const openai = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("https://my-proxy.example/v1/chat/completions", openai.endpoint);
+    try std.testing.expectEqualStrings("sk-proxy", openai.api_key);
+
+    const anthropic = try load(a, std.testing.io, &env, .{ .provider = "anthropic", .model = "claude-sonnet-4-5" });
+    try std.testing.expectEqualStrings("https://anthropic-proxy.example/v1/messages", anthropic.endpoint);
+    try std.testing.expectEqualStrings("sk-ant-proxy", anthropic.api_key);
+
+    const gemini = try load(a, std.testing.io, &env, .{ .provider = "gemini", .model = "gemini-2.5-flash" });
+    try std.testing.expectEqualStrings("https://gemini-proxy.example/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", gemini.endpoint);
+    try std.testing.expectEqualStrings("gemini-proxy-key", gemini.api_key);
+
+    // Env base without an env key still drops the old auth.json token.
+    const no_key_openai = try load(a, std.testing.io, &env_no_key, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("", no_key_openai.api_key);
+    const no_key_anthropic = try load(a, std.testing.io, &env_no_key, .{ .provider = "anthropic", .model = "claude-sonnet-4-5" });
+    try std.testing.expectEqualStrings("", no_key_anthropic.api_key);
+    const no_key_gemini = try load(a, std.testing.io, &env_no_key, .{ .provider = "gemini", .model = "gemini-2.5-flash" });
+    try std.testing.expectEqualStrings("", no_key_gemini.api_key);
+}
+
+test "endpoint matching normalizes equivalent URLs" {
+    try std.testing.expect(endpointsMatch("https://api.openai.com/v1", "HTTPS://API.OpenAI.com/v1"));
+    try std.testing.expect(endpointsMatch("https://api.openai.com/v1", "https://api.openai.com/v1/"));
+    try std.testing.expect(endpointsMatch("https://api.openai.com/v1", "https://api.openai.com:443/v1"));
+    try std.testing.expect(endpointsMatch("http://example.test/v1", "http://EXAMPLE.test:80/v1/"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1", "https://api.openai.com/v2"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1", "https://other.openai.com/v1"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1", "https://api.openai.com:8443/v1"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1", "http://api.openai.com/v1"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1", "https://api.openai.com/V1"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1#x", "https://api.openai.com/v1"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1?", "https://api.openai.com/v1"));
+    try std.testing.expect(!endpointsMatch("https://api.openai.com/v1?x=1", "https://api.openai.com/v1"));
+    try std.testing.expect(endpointsMatch("https://api.openai.com/v1?x=1", "HTTPS://API.OPENAI.COM:443/v1/?x=1"));
+}
+
+test "auth.json stored endpoint matching normalizes URL spellings" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"bound-key","endpoint":"https://bound.example/v1"}}
+    });
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    try env.put("ZPI_AUTH_FILE", auth_path);
+
+    try env.put("OPENAI_BASE_URL", "HTTPS://BOUND.example:443/v1/");
+    const bound_ok = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("bound-key", bound_ok.api_key);
+    try env.put("OPENAI_BASE_URL", "https://bound.example:8443/v1/");
+    const bound_bad = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("", bound_bad.api_key);
+}
+
+test "ZPI_MODELS_JSON model entries and modelOverrides replace file definitions without inheritance" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"shared":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-Provider":"file"},"models":[{"id":"m1","baseUrl":"http://127.0.0.1:5/v1","headers":{"X-Model-Old":"file"}},{"id":"same","headers":{"X-Same-Old":"file"}}],"modelOverrides":{"m1":{"headers":{"X-Override-Old":"file"},"maxTokens":1234},"same":{"headers":{"X-Same-Override":"file"}}}}}}
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+
+    // Env provider replaces models and modelOverrides wholesale.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"m1\",\"contextWindow\":2000,\"headers\":{\"X-Env-Model\":\"env\"}},{\"id\":\"same\",\"headers\":{\"X-Env\":\"env\"}}]}}}");
+    const m1 = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", m1.endpoint);
+    try std.testing.expectEqualStrings("", m1.api_key);
+    try std.testing.expectEqual(@as(u32, 16384), m1.max_tokens);
+    try std.testing.expectEqual(@as(u32, 2000), m1.context_window);
+    try std.testing.expect(http_headers.get(m1.headers, "x-provider") == null);
+    try std.testing.expect(http_headers.get(m1.headers, "x-model-old") == null);
+    try std.testing.expect(http_headers.get(m1.headers, "x-override-old") == null);
+    try std.testing.expectEqualStrings("env", http_headers.get(m1.headers, "x-env-model").?);
+
+    const same = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "same", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", same.endpoint);
+    try std.testing.expect(http_headers.get(same.headers, "x-same-old") == null);
+    try std.testing.expect(http_headers.get(same.headers, "x-same-override") == null);
+    try std.testing.expectEqualStrings("env", http_headers.get(same.headers, "x-env").?);
+
+    // Env-supplied modelOverrides and model-level baseUrl are preserved.
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"m1\",\"baseUrl\":\"http://127.0.0.1:5/v1\"}],\"modelOverrides\":{\"m1\":{\"headers\":{\"X-Env-Override\":\"env\"}}}}}}");
+    const env_override = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:5/v1/chat/completions", env_override.endpoint);
+    try std.testing.expectEqual(@as(u32, 16384), env_override.max_tokens);
+    try std.testing.expectEqualStrings("env", http_headers.get(env_override.headers, "x-env-override").?);
+    try std.testing.expect(http_headers.get(env_override.headers, "x-override-old") == null);
+}
+
+test "endpoint normalization lowercases scheme and host, drops default ports, and rejects query or fragment base URLs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("https://example.com/v1", try normalizeEndpoint(a, "HTTPS://EXAMPLE.com:443/v1/", .base_url));
+    try std.testing.expectEqualStrings("http://example.com/v1", try normalizeEndpoint(a, "HTTP://Example.COM:80/v1//", .base_url));
+    try std.testing.expectEqualStrings("https://example.com:8443/v1", try normalizeEndpoint(a, "https://example.com:8443/v1/", .base_url));
+    try std.testing.expectEqualStrings("https://example.com/v1/chat/completions?x=1", try normalizeEndpoint(a, "HTTPS://EXAMPLE.com:443/v1/chat/completions/?x=1", .endpoint));
+    try std.testing.expectError(error.InvalidBaseUrl, normalizeEndpoint(a, "https://example.com/v1#frag", .base_url));
+    try std.testing.expectError(error.InvalidBaseUrl, normalizeEndpoint(a, "https://example.com/v1?x=1", .base_url));
+    try std.testing.expectError(error.InvalidBaseUrl, normalizeEndpoint(a, "https://example.com/v1?", .base_url));
+    try std.testing.expectError(error.InvalidBaseUrl, normalizeEndpoint(a, "ftp://example.com/v1", .base_url));
+    try std.testing.expectError(error.InvalidEndpoint, normalizeEndpoint(a, "https://example.com/v1#frag", .endpoint));
+    try std.testing.expectError(error.InvalidBaseUrl, normalizeEndpoint(a, "https://example.com:99999/v1", .base_url));
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    for ([_][]const u8{
+        "{\"providers\":{\"fixture\":{\"baseUrl\":\"https://example.com/v1?x=1\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"fixture\":{\"baseUrl\":\"https://example.com/v1#f\",\"models\":[{\"id\":\"m\"}]}}}",
+        "{\"providers\":{\"fixture\":{\"baseUrl\":\"https://example.com/v1\",\"models\":[{\"id\":\"m\",\"baseUrl\":\"https://example.com/v2?x=1\"}]}}}",
+        "{\"providers\":{\"fixture\":{\"baseUrl\":\"https://example.com/v1\",\"models\":[{\"id\":\"m\",\"baseUrl\":\"https://example.com/v2#f\"}]}}}",
+    }) |raw| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = raw });
+        try std.testing.expectError(error.InvalidBaseUrl, load(a, std.testing.io, &env, .{ .provider = "fixture", .models_file = path }));
+    }
+
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"fixture\":{\"baseUrl\":\"https://example.com/v1?\",\"models\":[{\"id\":\"m\"}]}}}");
+    try std.testing.expectError(error.InvalidBaseUrl, load(a, std.testing.io, &env, .{ .provider = "fixture" }));
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"fixture\":{\"baseUrl\":\"https://example.com/v1\",\"models\":[{\"id\":\"m\"}]}}}");
+    try env.put("OPENAI_BASE_URL", "https://proxy.example/v1?x=1");
+    try std.testing.expectError(error.InvalidBaseUrl, load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" }));
+    try env.put("OPENAI_BASE_URL", "HTTPS://Proxy.Example:443/v1/");
+    try env.put("OPENAI_API_KEY", "env-key");
+    const normalized = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini" });
+    try std.testing.expectEqualStrings("https://proxy.example/v1/chat/completions", normalized.endpoint);
+    try std.testing.expectEqualStrings("env-key", normalized.api_key);
+
+    // A configured base URL is normalized before request construction.
+    const file_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"HTTP://127.0.0.1:8080/v1/","apiKey":"file-key","models":[{"id":"m"}]}}}
+    });
+    _ = env.swapRemove("ZPI_MODELS_JSON");
+    _ = env.swapRemove("OPENAI_BASE_URL");
+    _ = env.swapRemove("OPENAI_API_KEY");
+    const file_norm = try load(a, std.testing.io, &env, .{ .provider = "fixture", .model = "m", .models_file = file_path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/v1/chat/completions", file_norm.endpoint);
+    try std.testing.expectEqualStrings("file-key", file_norm.api_key);
+}
+
+test "CLI endpoint override only keeps credentials bound to the same effective endpoint" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-File":"file"},"models":[{"id":"m"}]}}}
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+
+    // Cross-origin --endpoint strips file apiKey and headers.
+    const cross = try load(a, std.testing.io, &env, .{ .provider = "fixture", .model = "m", .models_file = path, .endpoint = "http://127.0.0.1:7/v1" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", cross.endpoint);
+    try std.testing.expectEqualStrings("", cross.api_key);
+    try std.testing.expectEqual(@as(usize, 0), cross.headers.len);
+
+    // Matching equivalent --endpoint spelling keeps file credentials.
+    const same = try load(a, std.testing.io, &env, .{ .provider = "fixture", .model = "m", .models_file = path, .endpoint = "HTTP://127.0.0.1:9/v1/" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", same.endpoint);
+    try std.testing.expectEqualStrings("file-key", same.api_key);
+    try std.testing.expectEqualStrings("file", http_headers.get(same.headers, "x-file").?);
+
+    // Same-source CLI --api-key pairs with --endpoint; file headers still stay bound.
+    const cli_key = try load(a, std.testing.io, &env, .{ .provider = "fixture", .model = "m", .models_file = path, .endpoint = "http://127.0.0.1:7/v1", .api_key = "cli-key" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", cli_key.endpoint);
+    try std.testing.expectEqualStrings("cli-key", cli_key.api_key);
+    try std.testing.expectEqual(@as(usize, 0), cli_key.headers.len);
+
+    // Built-in env key stays bound to the built-in endpoint when CLI overrides --endpoint.
+    try env.put("OPENAI_API_KEY", "env-key");
+    const builtin_cross = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini", .endpoint = "https://proxy.example/v1" });
+    try std.testing.expectEqualStrings("https://proxy.example/v1/chat/completions", builtin_cross.endpoint);
+    try std.testing.expectEqualStrings("", builtin_cross.api_key);
+    const builtin_cli_key = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini", .endpoint = "https://proxy.example/v1", .api_key = "cli-key" });
+    try std.testing.expectEqualStrings("cli-key", builtin_cli_key.api_key);
+    _ = env.swapRemove("OPENAI_API_KEY");
+
+    // auth.json stored endpoint: matching CLI endpoint keeps it, mismatched drops it.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"bound-key","endpoint":"https://bound.example/v1"}}
+    });
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    try env.put("ZPI_AUTH_FILE", auth_path);
+    const auth_match = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini", .endpoint = "HTTPS://BOUND.example:443/v1/" });
+    try std.testing.expectEqualStrings("bound-key", auth_match.api_key);
+    const auth_mismatch = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini", .endpoint = "https://other.example/v1" });
+    try std.testing.expectEqualStrings("", auth_mismatch.api_key);
+
+    // Configured headers do not follow an auth.json endpoint override applied after matching.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"openai":{"headers":{"X-File":"file"},"models":[{"id":"gpt-4o-mini"}]}}}
+    });
+    const header_only = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o-mini", .models_file = path });
+    try std.testing.expectEqualStrings("https://bound.example/v1/chat/completions", header_only.endpoint);
+    try std.testing.expectEqualStrings("bound-key", header_only.api_key);
+    try std.testing.expect(http_headers.get(header_only.headers, "x-file") == null);
+}
+
+test "provider credentials and headers stay layered by endpoint when a model overrides baseUrl" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{
+        \\  "split":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"provider-key","headers":{"X-Provider":"provider"},"models":[
+        \\    {"id":"same","headers":{"X-Model-Same":"same"}},
+        \\    {"id":"remote","baseUrl":"http://127.0.0.1:5/v1","headers":{"X-Model-Remote":"remote","X-Model-Auth":"model-auth"}}
+        \\  ],"modelOverrides":{
+        \\    "same":{"headers":{"X-Override-Same":"same"}},
+        \\    "remote":{"headers":{"X-Override-Remote":"remote"}}
+        \\  }},
+        \\  "equal":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"equal-key","headers":{"X-Equal":"equal"},"models":[{"id":"m","baseUrl":"HTTP://127.0.0.1:9/v1/","headers":{"X-Equal-Model":"model"}}]}
+        \\}}
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+
+    // Same endpoint: provider and model layers both apply.
+    const same = try load(a, std.testing.io, &env, .{ .provider = "split", .model = "same", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", same.endpoint);
+    try std.testing.expectEqualStrings("provider-key", same.api_key);
+    try std.testing.expectEqualStrings("provider", http_headers.get(same.headers, "x-provider").?);
+    try std.testing.expectEqualStrings("same", http_headers.get(same.headers, "x-model-same").?);
+    try std.testing.expectEqualStrings("same", http_headers.get(same.headers, "x-override-same").?);
+
+    // Model baseUrl differs: provider apiKey and provider headers stay bound to
+    // provider.baseUrl, while model/override headers follow the model endpoint.
+    const remote = try load(a, std.testing.io, &env, .{ .provider = "split", .model = "remote", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:5/v1/chat/completions", remote.endpoint);
+    try std.testing.expectEqualStrings("", remote.api_key);
+    try std.testing.expect(http_headers.get(remote.headers, "x-provider") == null);
+    try std.testing.expectEqualStrings("remote", http_headers.get(remote.headers, "x-model-remote").?);
+    try std.testing.expectEqualStrings("remote", http_headers.get(remote.headers, "x-override-remote").?);
+    try std.testing.expectEqualStrings("model-auth", http_headers.get(remote.headers, "x-model-auth").?);
+
+    // A CLI endpoint override matching the model endpoint keeps only the
+    // model-bound headers, never the provider credential.
+    const remote_cli = try load(a, std.testing.io, &env, .{ .provider = "split", .model = "remote", .models_file = path, .endpoint = "http://127.0.0.1:5/v1" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:5/v1/chat/completions", remote_cli.endpoint);
+    try std.testing.expectEqualStrings("", remote_cli.api_key);
+    try std.testing.expect(http_headers.get(remote_cli.headers, "x-provider") == null);
+    try std.testing.expectEqualStrings("model-auth", http_headers.get(remote_cli.headers, "x-model-auth").?);
+
+    // A CLI endpoint override to a third address strips model headers too.
+    const third = try load(a, std.testing.io, &env, .{ .provider = "split", .model = "same", .models_file = path, .endpoint = "http://127.0.0.1:7/v1" });
+    try std.testing.expectEqualStrings("", third.api_key);
+    try std.testing.expectEqual(@as(usize, 0), third.headers.len);
+
+    // Equivalent spellings of the same base URL keep both layers.
+    const equal = try load(a, std.testing.io, &env, .{ .provider = "equal", .model = "m", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", equal.endpoint);
+    try std.testing.expectEqualStrings("equal-key", equal.api_key);
+    try std.testing.expectEqualStrings("equal", http_headers.get(equal.headers, "x-equal").?);
+    try std.testing.expectEqualStrings("model", http_headers.get(equal.headers, "x-equal-model").?);
+
+    // Provider-scoped sync resolution ignores model baseUrl/headers.
+    const scoped = try load(a, std.testing.io, &env, .{ .provider = "split", .models_file = path, .provider_scope = true });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", scoped.endpoint);
+    try std.testing.expectEqualStrings("provider-key", scoped.api_key);
+    try std.testing.expectEqualStrings("provider", http_headers.get(scoped.headers, "x-provider").?);
+    try std.testing.expect(http_headers.get(scoped.headers, "x-model-remote") == null);
+    try std.testing.expect(http_headers.get(scoped.headers, "x-model-same") == null);
+}
+
+test "legacy custom provider auth.json credentials bind to declared models.json baseUrl" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    const models_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    try env.put("HOME", home);
+    try env.put("ZPI_AUTH_FILE", auth_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"relay":{"api":"openai-completions","baseUrl":"HTTP://127.0.0.1:9/v1/","models":[{"id":"m"}]}}}
+    });
+    const legacy_auth =
+        \\{"relay":{"type":"api_key","key":"legacy-relay-key"}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = legacy_auth });
+
+    // v0.6.5 init stored only the key; the matching provider baseUrl binds it.
+    const upgraded = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m", .models_file = models_path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", upgraded.endpoint);
+    try std.testing.expectEqualStrings("legacy-relay-key", upgraded.api_key);
+
+    // The confirmed endpoint is persisted without rewriting the secret.
+    const auth_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(4096));
+    var auth_parsed = try std.json.parseFromSlice(std.json.Value, a, auth_after, .{});
+    const relay_auth = auth_parsed.value.object.get("relay").?.object;
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", relay_auth.get("endpoint").?.string);
+    try std.testing.expectEqualStrings("legacy-relay-key", relay_auth.get("key").?.string);
+
+    // New-format credentials (explicit endpoint) keep working unchanged.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"relay":{"type":"api_key","key":"bound-relay-key","endpoint":"http://127.0.0.1:9/v1"}}
+    });
+    const bound = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m", .models_file = models_path });
+    try std.testing.expectEqualStrings("bound-relay-key", bound.api_key);
+
+    // CLI --endpoint to a different address strips the legacy key and leaves
+    // the credential unbound so it never follows the override.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = legacy_auth });
+    const redirected = try load(a, std.testing.io, &env, .{
+        .provider = "relay",
+        .model = "m",
+        .models_file = models_path,
+        .endpoint = "http://127.0.0.1:7/v1",
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", redirected.endpoint);
+    try std.testing.expectEqualStrings("", redirected.api_key);
+    const unbound_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(4096));
+    var unbound_parsed = try std.json.parseFromSlice(std.json.Value, a, unbound_after, .{});
+    try std.testing.expect(unbound_parsed.value.object.get("relay").?.object.get("endpoint") == null);
+
+    // A full API endpoint equivalent to the declared baseUrl is the same endpoint.
+    const full_endpoint = try load(a, std.testing.io, &env, .{
+        .provider = "relay",
+        .model = "m",
+        .models_file = models_path,
+        .endpoint = "HTTP://127.0.0.1:9/v1/chat/completions/",
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", full_endpoint.endpoint);
+    try std.testing.expectEqualStrings("legacy-relay-key", full_endpoint.api_key);
+
+    // ZPI_MODELS_JSON replaces the provider from a separate source; the legacy
+    // unbound key must not attach to the env-injected endpoint.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = legacy_auth });
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"relay\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:8/v1\",\"models\":[{\"id\":\"m\"}]}}}");
+    const env_replaced = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m", .models_file = models_path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:8/v1/chat/completions", env_replaced.endpoint);
+    try std.testing.expectEqualStrings("", env_replaced.api_key);
+    const env_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(4096));
+    var env_parsed = try std.json.parseFromSlice(std.json.Value, a, env_after, .{});
+    try std.testing.expect(env_parsed.value.object.get("relay").?.object.get("endpoint") == null);
+}
+
+test "full API --endpoint URLs match endpoint-bound credentials without cross-endpoint leakage" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
+    try env.put("HOME", home);
+    try env.put("ZPI_AUTH_FILE", auth_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "{}" });
+
+    try env.put("OPENAI_API_KEY", "env-openai-key");
+    const chat_full = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "https://api.openai.com/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("https://api.openai.com/v1/chat/completions", chat_full.endpoint);
+    try std.testing.expectEqualStrings("env-openai-key", chat_full.api_key);
+
+    const chat_equiv = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "HTTPS://API.OPENAI.COM:443/v1/chat/completions/",
+    });
+    try std.testing.expectEqualStrings("https://api.openai.com/v1/chat/completions", chat_equiv.endpoint);
+    try std.testing.expectEqualStrings("env-openai-key", chat_equiv.api_key);
+
+    const chat_cross_host = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "https://other.example/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("", chat_cross_host.api_key);
+    const chat_cross_port = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "https://api.openai.com:8443/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("", chat_cross_port.api_key);
+    const chat_cross_path = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "https://api.openai.com/v2/chat/completions",
+    });
+    try std.testing.expectEqualStrings("", chat_cross_path.api_key);
+
+    // Responses models expect /responses; a Chat Completions path does not match.
+    const responses_full = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-5",
+        .endpoint = "https://api.openai.com/v1/responses",
+    });
+    try std.testing.expectEqual(Api.openai_responses, responses_full.api);
+    try std.testing.expectEqualStrings("https://api.openai.com/v1/responses", responses_full.endpoint);
+    try std.testing.expectEqualStrings("env-openai-key", responses_full.api_key);
+    const responses_cross_api = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-5",
+        .endpoint = "https://api.openai.com/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("", responses_cross_api.api_key);
+
+    try env.put("ANTHROPIC_API_KEY", "env-ant-key");
+    const anthropic_full = try load(a, std.testing.io, &env, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-5",
+        .endpoint = "https://api.anthropic.com/v1/messages",
+    });
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", anthropic_full.endpoint);
+    try std.testing.expectEqualStrings("env-ant-key", anthropic_full.api_key);
+    const anthropic_base = try load(a, std.testing.io, &env, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-5",
+        .endpoint = "https://api.anthropic.com/v1",
+    });
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", anthropic_base.endpoint);
+    try std.testing.expectEqualStrings("env-ant-key", anthropic_base.api_key);
+    const anthropic_cross_api = try load(a, std.testing.io, &env, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-5",
+        .endpoint = "https://api.anthropic.com/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("", anthropic_cross_api.api_key);
+
+    try env.put("GEMINI_API_KEY", "env-gem-key");
+    const gemini_full = try load(a, std.testing.io, &env, .{
+        .provider = "gemini",
+        .model = "gemini-2.5-flash",
+        .endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    });
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", gemini_full.endpoint);
+    try std.testing.expectEqualStrings("env-gem-key", gemini_full.api_key);
+    const gemini_no_sse = try load(a, std.testing.io, &env, .{
+        .provider = "gemini",
+        .model = "gemini-2.5-flash",
+        .endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+    });
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", gemini_no_sse.endpoint);
+    try std.testing.expectEqualStrings("env-gem-key", gemini_no_sse.api_key);
+    const gemini_cross_model = try load(a, std.testing.io, &env, .{
+        .provider = "gemini",
+        .model = "gemini-2.5-flash",
+        .endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+    });
+    try std.testing.expectEqualStrings("", gemini_cross_model.api_key);
+    const gemini_cross_host = try load(a, std.testing.io, &env, .{
+        .provider = "gemini",
+        .model = "gemini-2.5-flash",
+        .endpoint = "https://evil.example/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    });
+    try std.testing.expectEqualStrings("", gemini_cross_host.api_key);
+
+    // Custom provider apiKey and headers follow an equivalent full endpoint.
+    const models_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-File":"file"},"models":[{"id":"m"}]}}}
+    });
+    const file_full = try load(a, std.testing.io, &env, .{
+        .provider = "fixture",
+        .model = "m",
+        .models_file = models_path,
+        .endpoint = "http://127.0.0.1:9/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", file_full.endpoint);
+    try std.testing.expectEqualStrings("file-key", file_full.api_key);
+    try std.testing.expectEqualStrings("file", http_headers.get(file_full.headers, "x-file").?);
+    const file_cross_api = try load(a, std.testing.io, &env, .{
+        .provider = "fixture",
+        .model = "m",
+        .models_file = models_path,
+        .endpoint = "http://127.0.0.1:9/v1/responses",
+    });
+    try std.testing.expectEqualStrings("", file_cross_api.api_key);
+    try std.testing.expect(http_headers.get(file_cross_api.headers, "x-file") == null);
+
+    // Stored auth.json endpoint base matches the equivalent full API endpoint.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
+        \\{"openai":{"type":"api_key","key":"bound-key","endpoint":"https://bound.example/v1"}}
+    });
+    const bound_full = try load(a, std.testing.io, &env, .{
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "https://bound.example/v1/chat/completions",
+    });
+    try std.testing.expectEqualStrings("https://bound.example/v1/chat/completions", bound_full.endpoint);
+    try std.testing.expectEqualStrings("bound-key", bound_full.api_key);
 }

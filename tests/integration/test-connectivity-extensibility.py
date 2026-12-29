@@ -97,6 +97,21 @@ def start_mock_server(state: MockBackendState) -> tuple[ThreadingHTTPServer, int
         def do_GET(self) -> None:
             state.record("GET", self.path, dict(self.headers), "")
             port = self.server.server_address[1]
+            if self.path == "/redirect-same/v1/models":
+                self.send_response(307)
+                self.send_header("Location", "/v1/models")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/redirect-cross/v1/models":
+                self.send_response(307)
+                self.send_header("Location", f"http://localhost:{port}/leak-target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/leak-target":
+                self._send_json(200, {"data": [{"id": "leaked-model"}]})
+                return
             if self.path == "/v1/models":
                 self._send_json(200, {"data": [{"id": "gpt-5-synced"}]})
                 return
@@ -602,6 +617,165 @@ def main() -> None:
             r = run_zpi(["models", "list", "--provider", "openai"], base_env, proj_dir)
             assert r.returncode == 0, r.stderr
             assert "openai/gpt-5-synced" in r.stdout and "ctx=512k" in r.stdout and "$2.50/$12.00" in r.stdout, r.stdout
+
+            # Credentialed model sync redirects: same-origin follows with the key;
+            # cross-origin redirects are blocked and never receive the credential.
+            redirect_models = agent_dir / "redirect-models.json"
+            redirect_models.write_text(json.dumps({"providers": {
+                "redirect-same": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/redirect-same/v1",
+                    "apiKey": "same-secret",
+                    "models": [{"id": "m"}],
+                },
+                "redirect-cross": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/redirect-cross/v1",
+                    "apiKey": "cross-secret",
+                    "models": [{"id": "m"}],
+                },
+                "redirect-header-same": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/redirect-same/v1",
+                    "headers": {"X-Token": "header-secret"},
+                    "models": [{"id": "m"}],
+                },
+                "redirect-header-cross": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/redirect-cross/v1",
+                    "headers": {"X-Token": "header-secret"},
+                    "models": [{"id": "m"}],
+                },
+            }}))
+            r = run_zpi(["models", "sync", "--no-models-dev", "--models-file", str(redirect_models)], base_env, proj_dir)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert "CrossOriginRedirectBlocked" in r.stdout, r.stdout
+            assert "Native /models:  2 model(s) across 2 provider(s)" in r.stdout, r.stdout
+            followed = [x for x in state.recorded_requests
+                        if x["path"] == "/v1/models" and x["headers"].get("authorization") == "Bearer same-secret"]
+            assert followed, "same-origin credentialed redirect did not follow"
+            header_followed = [x for x in state.recorded_requests
+                               if x["path"] == "/v1/models" and x["headers"].get("x-token") == "header-secret"]
+            assert header_followed, "same-origin custom-header redirect did not follow"
+            assert "authorization" not in header_followed[-1]["headers"], header_followed[-1]["headers"]
+            assert not any(x["path"] == "/leak-target" for x in state.recorded_requests)
+            cache_text = (agent_dir / "models-cache.json").read_text()
+            assert "redirect-same" in cache_text and "redirect-header-same" in cache_text
+
+            # A provider whose credentials cannot resolve (missing env var,
+            # invalid credential, oversized headers) is skipped without failing
+            # other providers, and --provider filters before resolution.
+            skip_models = agent_dir / "skip-models.json"
+            skip_models.write_text(json.dumps({"providers": {
+                "sync-ok": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/v1",
+                    "apiKey": "ok-sync-key",
+                    "models": [{"id": "m"}],
+                },
+                "sync-missing-env": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/v1",
+                    "apiKey": "$ZPI_TEST_UNSET_SYNC_KEY",
+                    "models": [{"id": "m"}],
+                },
+                "sync-bad-key": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/v1",
+                    "apiKey": "line1\nline2",
+                    "models": [{"id": "m"}],
+                },
+                "sync-big-header": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/v1",
+                    "headers": {"X-Big": "x" * 17000},
+                    "models": [{"id": "m"}],
+                },
+            }}))
+            r = run_zpi(["models", "sync", "--no-models-dev", "--models-file", str(skip_models)], base_env, proj_dir)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert "Native /models:  1 model(s) across 1 provider(s)" in r.stdout, r.stdout
+            ok_sync = [x for x in state.recorded_requests
+                       if x["path"] == "/v1/models" and x["headers"].get("authorization") == "Bearer ok-sync-key"]
+            assert ok_sync, "valid provider sync was blocked by unrelated credential errors"
+            r = run_zpi(
+                ["models", "sync", "--no-models-dev", "--provider", "sync-ok", "--models-file", str(skip_models)],
+                base_env,
+                proj_dir,
+            )
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert "Native /models:  1 model(s) across 1 provider(s)" in r.stdout, r.stdout
+
+            # Custom provider onboarding binds its saved key to the normalized endpoint.
+            init_agent = root / "init-agent"
+            init_agent.mkdir()
+            init_env = dict(base_env, PI_CODING_AGENT_DIR=str(init_agent))
+            r = run_zpi(
+                ["init"],
+                init_env,
+                proj_dir,
+                stdin_data=f"7\ninitrelay\n{base}/init-relay/v1/\n1\ninit-model\ninit-key-secret\n",
+            )
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert "init-key-secret" not in r.stdout and "init-key-secret" not in r.stderr
+            init_auth = json.loads((init_agent / "auth.json").read_text())
+            assert init_auth["initrelay"].get("endpoint") == f"{base}/init-relay/v1", init_auth
+            init_models = json.loads((init_agent / "models.json").read_text())
+            assert init_models["providers"]["initrelay"]["baseUrl"] == f"{base}/init-relay/v1", init_models
+            r = run_zpi(["-p", "--no-session", "--no-tools", "--model", "initrelay/init-model", "hello init"], init_env, proj_dir)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            init_req = [x for x in state.recorded_requests if x["path"] == "/init-relay/v1/chat/completions"][-1]
+            assert init_req["headers"].get("authorization") == "Bearer init-key-secret", init_req["headers"]
+
+            # v0.6.5 upgrade: auth.json without endpoint follows the same models.json provider baseUrl.
+            legacy_agent = root / "legacy-agent"
+            legacy_agent.mkdir()
+            (legacy_agent / "models.json").write_text(json.dumps({"providers": {
+                "legacyrelay": {
+                    "api": "openai-completions",
+                    "baseUrl": f"{base}/legacy-relay/v1",
+                    "models": [{"id": "init-model"}],
+                }
+            }}))
+            legacy_auth_path = legacy_agent / "auth.json"
+            legacy_auth_path.write_text(json.dumps({"legacyrelay": {"type": "api_key", "key": "legacy-upgrade-key"}}))
+            legacy_env = dict(base_env, PI_CODING_AGENT_DIR=str(legacy_agent))
+            r = run_zpi(["-p", "--no-session", "--no-tools", "--model", "legacyrelay/init-model", "hello legacy"], legacy_env, proj_dir)
+            assert r.returncode == 0 and "ok:/legacy-relay/v1/chat/completions" in r.stdout, (r.stdout, r.stderr)
+            legacy_req = [x for x in state.recorded_requests if x["path"] == "/legacy-relay/v1/chat/completions"][-1]
+            assert legacy_req["headers"].get("authorization") == "Bearer legacy-upgrade-key", legacy_req["headers"]
+            assert json.loads(legacy_auth_path.read_text())["legacyrelay"].get("endpoint") == f"{base}/legacy-relay/v1"
+
+            # A different CLI endpoint strips the legacy key instead of rebinding it.
+            legacy_auth_path.write_text(json.dumps({"legacyrelay": {"type": "api_key", "key": "legacy-upgrade-key"}}))
+            r = run_zpi(
+                ["-p", "--no-session", "--no-tools", "--model", "legacyrelay/init-model", "--endpoint", f"{base}/other-relay/v1", "hi"],
+                legacy_env,
+                proj_dir,
+            )
+            assert r.returncode == 0 and "ok:/other-relay/v1/chat/completions" in r.stdout, (r.stdout, r.stderr)
+            other_req = [x for x in state.recorded_requests if x["path"] == "/other-relay/v1/chat/completions"][-1]
+            assert "authorization" not in other_req["headers"], other_req["headers"]
+            assert json.loads(legacy_auth_path.read_text())["legacyrelay"].get("endpoint") is None
+
+            # Complete API --endpoint URLs match bound env credentials; other endpoints still strip them.
+            full_env = dict(base_env, OPENAI_API_KEY="env-full-key")
+            r = run_zpi(
+                ["-p", "--no-session", "--no-tools", "--provider", "openai", "--model", "gpt-4o-mini", "--endpoint", f"{base}/v1/chat/completions", "hi"],
+                full_env,
+                proj_dir,
+            )
+            assert r.returncode == 0 and "ok:/v1/chat/completions" in r.stdout, (r.stdout, r.stderr)
+            full_req = [x for x in state.recorded_requests if x["path"] == "/v1/chat/completions"][-1]
+            assert full_req["headers"].get("authorization") == "Bearer env-full-key", full_req["headers"]
+            r = run_zpi(
+                ["-p", "--no-session", "--no-tools", "--provider", "openai", "--model", "gpt-4o-mini", "--endpoint", f"{base}/other/v1/chat/completions", "hi"],
+                full_env,
+                proj_dir,
+            )
+            assert r.returncode == 0 and "ok:/other/v1/chat/completions" in r.stdout, (r.stdout, r.stderr)
+            other_full_req = [x for x in state.recorded_requests if x["path"] == "/other/v1/chat/completions"][-1]
+            assert "authorization" not in other_full_req["headers"], other_full_req["headers"]
 
             # ------------------------------------------------------------------
             # 2. Unified OAuth (all 6 providers + auto-refresh + secret redaction)

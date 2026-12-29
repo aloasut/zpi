@@ -83,7 +83,12 @@ pub const LoginOptions = struct {
     mcp_url: ?[]const u8 = null,
     /// Explicit opt-in to allow loopback (127.0.0.1 / ::1 / localhost) endpoints in MCP OAuth 2.1.
     allow_loopback: bool = false,
+    /// Normalizes base URLs so a login refuses to replace an auth.json
+    /// credential bound to a different endpoint.
+    normalize_endpoint: ?EndpointNormalizer = null,
 };
+
+pub const EndpointNormalizer = *const fn (std.mem.Allocator, []const u8) anyerror![]const u8;
 
 pub const LoginResult = struct {
     provider: []const u8,
@@ -209,6 +214,73 @@ pub fn save(
     try root.put(allocator, key, .{ .object = obj });
     try mcp_config.writeJsonPrivateAtomic(allocator, io, path, .{ .object = root });
     return path;
+}
+
+fn credentialEndpointRaw(provider: []const u8, cred: StoredCredential) ![]const u8 {
+    if (cred.endpoint) |endpoint| return endpoint;
+    const provider_default = catalog.findProvider(provider) orelse return error.ProviderNotConfigured;
+    return provider_default.base_url;
+}
+
+/// Saves a freshly logged-in credential, first refusing to replace an existing
+/// credential whose stored endpoint differs from the one about to be written.
+fn saveLoginCredential(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+    cred: StoredCredential,
+    opts: LoginOptions,
+) ![]const u8 {
+    if (opts.normalize_endpoint) |normalize| {
+        const target_raw = credentialEndpointRaw(provider, cred) catch return error.InvalidBaseUrl;
+        const target_endpoint = normalize(allocator, target_raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidBaseUrl,
+        };
+        defer allocator.free(target_endpoint);
+        if (try load(allocator, io, env, provider)) |existing| {
+            const existing_raw = credentialEndpointRaw(provider, existing) catch return error.CredentialEndpointConflict;
+            const existing_endpoint = normalize(allocator, existing_raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CredentialEndpointConflict,
+            };
+            defer allocator.free(existing_endpoint);
+            if (!std.mem.eql(u8, existing_endpoint, target_endpoint)) return error.CredentialEndpointConflict;
+        }
+    }
+    return save(allocator, io, env, provider, cred);
+}
+
+/// Persist the endpoint of a credential stored without one, leaving all other
+/// fields untouched. Returns false if the credential is missing, malformed, or
+/// already bound.
+pub fn bindCredentialEndpoint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+    endpoint: []const u8,
+) !bool {
+    if (endpoint.len == 0) return false;
+    const path = (try authFilePath(allocator, env)) orelse return false;
+    var root = try readAuthRootOrEmpty(allocator, io, path);
+    const key = normalizeAuthKey(provider);
+    const entry = root.getPtr(key) orelse blk: {
+        if (!std.mem.eql(u8, key, provider)) {
+            if (root.getPtr(provider)) |raw| break :blk raw;
+        }
+        return false;
+    };
+    if (entry.* != .object) return false;
+    if (entry.object.get("endpoint")) |existing| switch (existing) {
+        .string => |text| if (text.len > 0) return false,
+        else => return false,
+    };
+    if ((try parseStoredCredential(allocator, entry.*)) == null) return false;
+    try entry.object.put(allocator, "endpoint", .{ .string = try allocator.dupe(u8, endpoint) });
+    try mcp_config.writeJsonPrivateAtomic(allocator, io, path, .{ .object = root });
+    return true;
 }
 
 pub fn remove(
@@ -478,7 +550,7 @@ fn loginOpenAiCodex(
         }
     }
 
-    const path = try save(allocator, io, env, "openai-codex", cred);
+    const path = try saveLoginCredential(allocator, io, env, "openai-codex", cred, opts);
     return .{
         .provider = "openai-codex",
         .kind = .oauth,
@@ -562,7 +634,7 @@ fn loginGitHubCopilot(
     }
     const github_oauth_token = gh_token orelse return error.OAuthTimedOut;
     const copilot_cred = try exchangeCopilotSessionToken(allocator, io, env, github_oauth_token);
-    const path = try save(allocator, io, env, "github-copilot", copilot_cred);
+    const path = try saveLoginCredential(allocator, io, env, "github-copilot", copilot_cred, opts);
     return .{
         .provider = "github-copilot",
         .kind = .oauth,
@@ -663,8 +735,12 @@ fn loginAnthropic(
     const payload = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = body_obj }, .{});
 
     const resp_body = try httpPost(allocator, io, env, token_url, "application/json", payload, &.{});
-    const cred = try parseTokenResponse(allocator, io, resp_body, .{ .kind = .oauth, .access = "" }, token_url, client_id, null);
-    const path = try save(allocator, io, env, "anthropic", cred);
+    const cred = try parseTokenResponse(allocator, io, resp_body, .{
+        .kind = .oauth,
+        .access = "",
+        .endpoint = env.get("ANTHROPIC_BASE_URL") orelse "https://api.anthropic.com/v1",
+    }, token_url, client_id, null);
+    const path = try saveLoginCredential(allocator, io, env, "anthropic", cred, opts);
     return .{
         .provider = "anthropic",
         .kind = .oauth,
@@ -723,8 +799,12 @@ fn loginGemini(
     try appendFormField(allocator, &form, "redirect_uri", redirect_uri);
 
     const resp_body = try httpPost(allocator, io, env, token_url, "application/x-www-form-urlencoded", form.items, &.{});
-    const cred = try parseTokenResponse(allocator, io, resp_body, .{ .kind = .oauth, .access = "" }, token_url, client_id, client_secret);
-    const path = try save(allocator, io, env, "gemini", cred);
+    const cred = try parseTokenResponse(allocator, io, resp_body, .{
+        .kind = .oauth,
+        .access = "",
+        .endpoint = env.get("GEMINI_BASE_URL") orelse "https://generativelanguage.googleapis.com/v1beta",
+    }, token_url, client_id, client_secret);
+    const path = try saveLoginCredential(allocator, io, env, "gemini", cred, opts);
     return .{
         .provider = "gemini",
         .kind = .oauth,
@@ -783,7 +863,7 @@ fn loginOpenRouter(
         .access = key,
         .endpoint = env.get("OPENROUTER_BASE_URL") orelse "https://openrouter.ai/api/v1",
     };
-    const path = try save(allocator, io, env, "openrouter", cred);
+    const path = try saveLoginCredential(allocator, io, env, "openrouter", cred, opts);
     return .{
         .provider = "openrouter",
         .kind = .api_key,
@@ -822,7 +902,7 @@ fn loginOpenCodeGo(
         .access = try allocator.dupe(u8, token),
         .endpoint = env.get("OPENCODE_GO_BASE_URL") orelse "https://opencode.ai/zen/go/v1",
     };
-    const path = try save(allocator, io, env, "opencode-go", cred);
+    const path = try saveLoginCredential(allocator, io, env, "opencode-go", cred, opts);
     return .{
         .provider = "opencode-go",
         .kind = .api_key,
@@ -983,7 +1063,7 @@ pub fn loginMcpOAuth21(
     }, token_endpoint, client_id, client_secret);
     cred.resource = try allocator.dupe(u8, mcp_url);
 
-    const path = try save(allocator, io, env, auth_key, cred);
+    const path = try saveLoginCredential(allocator, io, env, auth_key, cred, opts);
     return .{
         .provider = try allocator.dupe(u8, auth_key),
         .kind = .oauth,
@@ -1676,6 +1756,10 @@ test "OpenRouter PKCE exchange, Copilot device flow, and token refresh work agai
                     req.respond("{\"token\":\"tid=copilot_session_1\",\"expires_at\":4102444800,\"endpoints\":{\"api\":\"https://api.githubcopilot.com\"}}", .{
                         .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
                     }) catch {};
+                } else if (std.mem.eql(u8, target, "/copilot/exchange-enterprise")) {
+                    req.respond("{\"token\":\"copilot_enterprise_tok\",\"expires_at\":4102444800,\"endpoints\":{\"api\":\"https://api.enterprise.githubcopilot.com\"}}", .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
                 } else if (std.mem.eql(u8, target, "/codex/token")) {
                     req.respond("{\"access_token\":\"codex_refreshed_tok\",\"refresh_token\":\"codex_rt_2\",\"expires_in\":3600}", .{
                         .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
@@ -1753,6 +1837,54 @@ test "OpenRouter PKCE exchange, Copilot device flow, and token refresh work agai
     const loaded_cop = (try resolveValidCredential(a, io, &env, "copilot", false)).?;
     try std.testing.expectEqualStrings("tid=copilot_session_1", loaded_cop.token);
     try std.testing.expect(loaded_cop.extra_headers.len >= 3);
+
+    // 2b. Login guard compares the exchanged credential endpoint with the
+    // stored one before saving.
+    const normalize_endpoint = struct {
+        fn normalize(allocator: std.mem.Allocator, raw: []const u8) anyerror![]const u8 {
+            return allocator.dupe(u8, raw);
+        }
+    }.normalize;
+
+    // Same default endpoint: the stored credential is replaced.
+    const same_res = try login(a, io, &env, .{
+        .provider = "github-copilot",
+        .no_browser = true,
+        .normalize_endpoint = normalize_endpoint,
+    }, &out.writer);
+    try std.testing.expectEqual(CredentialKind.oauth, same_res.kind);
+
+    // Stored default credential vs enterprise exchange endpoint: refused and kept.
+    const default_cred = (try load(a, io, &env, "github-copilot")).?;
+    try std.testing.expectEqualStrings("https://api.githubcopilot.com", default_cred.endpoint.?);
+    try env.put("ZPI_OAUTH_COPILOT_EXCHANGE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/copilot/exchange-enterprise", .{port}));
+    try std.testing.expectError(error.CredentialEndpointConflict, login(a, io, &env, .{
+        .provider = "github-copilot",
+        .no_browser = true,
+        .normalize_endpoint = normalize_endpoint,
+    }, &out.writer));
+    const kept_default = (try load(a, io, &env, "github-copilot")).?;
+    try std.testing.expectEqualStrings("https://api.githubcopilot.com", kept_default.endpoint.?);
+    try std.testing.expectEqualStrings(default_cred.access, kept_default.access);
+
+    // Stored enterprise credential vs enterprise exchange endpoint: accepted.
+    _ = try save(a, io, &env, "github-copilot", .{
+        .kind = .oauth,
+        .access = "enterprise_old_tok",
+        .refresh = "enterprise_refresh",
+        .expires = 4102444800,
+        .endpoint = "https://api.enterprise.githubcopilot.com",
+    });
+    const enterprise_res = try login(a, io, &env, .{
+        .provider = "github-copilot",
+        .no_browser = true,
+        .normalize_endpoint = normalize_endpoint,
+    }, &out.writer);
+    try std.testing.expectEqual(CredentialKind.oauth, enterprise_res.kind);
+    const updated_enterprise = (try load(a, io, &env, "github-copilot")).?;
+    try std.testing.expectEqualStrings("https://api.enterprise.githubcopilot.com", updated_enterprise.endpoint.?);
+    try std.testing.expectEqualStrings("copilot_enterprise_tok", updated_enterprise.access);
+    try env.put("ZPI_OAUTH_COPILOT_EXCHANGE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/copilot/exchange", .{port}));
 
     // 3. Automatic refresh on expired Codex OAuth token
     _ = try save(a, io, &env, "openai-codex", .{

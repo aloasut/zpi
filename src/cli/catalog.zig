@@ -895,6 +895,37 @@ fn parseFlatCost(val: std.json.Value) ?ModelCost {
     return if (any) cost else null;
 }
 
+fn catalogFetchUri(url: []const u8) !std.Uri {
+    if (url.len == 0 or std.mem.indexOfAny(u8, url, "\x00\r\n") != null) return error.InvalidEndpoint;
+    const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
+    if ((!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) or uri.user != null or uri.password != null) {
+        return error.InvalidEndpoint;
+    }
+    return uri;
+}
+
+/// Any configured or runtime header may carry a credential (custom tokens,
+/// cookies, Authorization, API keys), so cross-origin redirects are only safe
+/// when the request sends no extra headers at all.
+fn redirectsRequireSameOrigin(headers: []const std.http.Header) bool {
+    return headers.len > 0;
+}
+
+fn catalogOriginMatches(a: std.Uri, b: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    var abuf: [std.Io.net.HostName.max_len]u8 = undefined;
+    var bbuf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const ah = std.Io.net.HostName.fromUri(a, &abuf) catch return false;
+    const bh = std.Io.net.HostName.fromUri(b, &bbuf) catch return false;
+    if (!std.ascii.eqlIgnoreCase(ah.bytes, bh.bytes)) return false;
+    const default_port: u16 = if (std.ascii.eqlIgnoreCase(a.scheme, "https")) 443 else 80;
+    return (a.port orelse default_port) == (b.port orelse default_port);
+}
+
+fn isRedirectStatus(status: u16) bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
+
 fn httpGetJson(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -902,37 +933,58 @@ fn httpGetJson(
     url: []const u8,
     headers: []const std.http.Header,
 ) ![]u8 {
-    const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
-    if ((!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) or uri.user != null or uri.password != null) {
-        return error.InvalidEndpoint;
-    }
     try http_headers.validateAll(headers);
+    const same_origin_only = redirectsRequireSameOrigin(headers);
+    const initial_uri = try catalogFetchUri(url);
+    var current_uri = initial_uri;
+    var hop: usize = 0;
+    while (true) {
+        var client: std.http.Client = .{ .allocator = allocator, .io = io };
+        defer client.deinit();
+        var proxy_arena = std.heap.ArenaAllocator.init(allocator);
+        defer proxy_arena.deinit();
+        client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
 
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    var proxy_arena = std.heap.ArenaAllocator.init(allocator);
-    defer proxy_arena.deinit();
-    client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+        var req = try client.request(.GET, current_uri, .{
+            .extra_headers = headers,
+            .redirect_behavior = .unhandled,
+        });
+        defer req.deinit();
+        try req.sendBodiless();
 
-    var req = try client.request(.GET, uri, .{
-        .extra_headers = headers,
-        .redirect_behavior = @fromBackingInt(@intCast(3)),
-    });
-    defer req.deinit();
-    try req.sendBodiless();
+        var redirect_buf: [8192]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+        const status_code: u16 = @backingInt(response.head.status);
+        if (isRedirectStatus(status_code)) {
+            if (hop >= 3) return error.HttpRequestFailed;
+            const loc = response.head.location orelse return error.HttpRequestFailed;
+            if (loc.len == 0 or loc.len > 4096) return error.InvalidEndpoint;
+            var resolve_buf: [8192]u8 = undefined;
+            if (loc.len > resolve_buf.len) return error.InvalidEndpoint;
+            @memcpy(resolve_buf[0..loc.len], loc);
+            var aux: []u8 = &resolve_buf;
+            const resolved = current_uri.resolveInPlace(loc.len, &aux) catch return error.InvalidEndpoint;
+            const next_url = try std.fmt.allocPrint(allocator, "{f}", .{resolved});
+            const next_uri = try catalogFetchUri(next_url);
+            // Redirects with any extra header may only go to the same origin.
+            if (same_origin_only and !catalogOriginMatches(initial_uri, next_uri)) {
+                return error.CrossOriginRedirectBlocked;
+            }
+            current_uri = next_uri;
+            hop += 1;
+            continue;
+        }
+        if (response.head.status != .ok) return error.HttpRequestFailed;
 
-    var redirect_buf: [8192]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buf);
-    if (response.head.status != .ok) return error.HttpRequestFailed;
-
-    var transfer_buf: [8192]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
-    return reader.allocRemaining(allocator, .limited(max_http_response_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => error.ResponseTooLarge,
-        else => err,
-    };
+        var transfer_buf: [8192]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
+        return reader.allocRemaining(allocator, .limited(max_http_response_bytes)) catch |err| switch (err) {
+            error.StreamTooLong => error.ResponseTooLarge,
+            else => err,
+        };
+    }
 }
 
 fn findEntryIndex(entries: []const ModelEntry, provider: []const u8, id: []const u8) ?usize {
@@ -1164,4 +1216,137 @@ test "ModelCost computes API-aware cost, prompt cache hit rate, and savings accu
     // 0.25*2 + 0.1*8 + 0.75*0.5 = 0.50 + 0.80 + 0.375 = 1.675
     try std.testing.expectApproxEqAbs(@as(f64, 1.675), oai_usd, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 0.04), openai_pricing.estimateInputSavingsUsd(20_000), 0.0001);
+}
+
+test "catalog redirect guards require same-origin for requests with any header" {
+    try std.testing.expect(redirectsRequireSameOrigin(&.{.{ .name = "Authorization", .value = "Bearer x" }}));
+    try std.testing.expect(redirectsRequireSameOrigin(&.{.{ .name = "x-token", .value = "custom" }}));
+    try std.testing.expect(redirectsRequireSameOrigin(&.{.{ .name = "accept", .value = "application/json" }}));
+    try std.testing.expect(!redirectsRequireSameOrigin(&.{}));
+
+    const base = try catalogFetchUri("https://example.com/v1/models");
+    try std.testing.expect(catalogOriginMatches(base, try catalogFetchUri("HTTPS://EXAMPLE.com:443/v1/models")));
+    try std.testing.expect(!catalogOriginMatches(base, try catalogFetchUri("http://example.com/v1/models")));
+    try std.testing.expect(!catalogOriginMatches(base, try catalogFetchUri("https://example.com:8443/v1/models")));
+    try std.testing.expect(!catalogOriginMatches(base, try catalogFetchUri("https://other.example/v1/models")));
+    try std.testing.expectError(error.InvalidEndpoint, catalogFetchUri("ftp://example.com/v1/models"));
+    try std.testing.expectError(error.InvalidEndpoint, catalogFetchUri("https://user@example.com/v1/models"));
+    try std.testing.expect(isRedirectStatus(302));
+    try std.testing.expect(!isRedirectStatus(200));
+}
+
+test "catalog blocks cross-origin redirects whenever any extra header is present" {
+    const io = std.testing.io;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var redirect_server = try addr.listen(io, .{ .reuse_address = true });
+    defer redirect_server.deinit(io);
+    const redirect_port = redirect_server.socket.address.getPort();
+    var target_server = try addr.listen(io, .{ .reuse_address = true });
+    defer target_server.deinit(io);
+    const target_port = target_server.socket.address.getPort();
+
+    const TargetState = struct {
+        hits: std.atomic.Value(usize) = .init(0),
+        saw_token: std.atomic.Value(bool) = .init(false),
+    };
+    const TargetCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        state: *TargetState,
+        fn run(ctx: @This()) void {
+            var stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var reader = stream.reader(ctx.io, &rbuf);
+            var writer = stream.writer(ctx.io, &wbuf);
+            var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+            var req = http_server.receiveHead() catch return;
+            var headers = req.iterateHeaders();
+            while (headers.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "x-token")) ctx.state.saw_token.store(true, .monotonic);
+            }
+            _ = req.respond("{\"data\":[{\"id\":\"target-model\"}]}", .{
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            }) catch {};
+            _ = ctx.state.hits.fetchAdd(1, .monotonic);
+        }
+    };
+    const RedirectCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        target_port: u16,
+        redirect_port: u16,
+        fn run(ctx: @This()) void {
+            var served: usize = 0;
+            while (served < 4) : (served += 1) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch return;
+                if (std.mem.eql(u8, req.head.target, "/same-ok")) {
+                    req.respond("{\"data\":[{\"id\":\"same-ok\"}]}", .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                    continue;
+                }
+                var loc_buf: [128]u8 = undefined;
+                var location: []const u8 = "";
+                if (std.mem.eql(u8, req.head.target, "/start-same")) {
+                    location = std.fmt.bufPrint(&loc_buf, "http://127.0.0.1:{d}/same-ok", .{ctx.redirect_port}) catch "";
+                } else {
+                    location = std.fmt.bufPrint(&loc_buf, "http://127.0.0.1:{d}/target", .{ctx.target_port}) catch "";
+                }
+                req.respond("", .{
+                    .status = .temporary_redirect,
+                    .extra_headers = &.{.{ .name = "location", .value = location }},
+                }) catch {};
+            }
+        }
+    };
+
+    var target_state: TargetState = .{};
+    var redirect_thread = try std.Thread.spawn(.{}, RedirectCtx.run, .{RedirectCtx{ .srv = &redirect_server, .io = io, .target_port = target_port, .redirect_port = redirect_port }});
+    var target_thread = try std.Thread.spawn(.{}, TargetCtx.run, .{TargetCtx{ .srv = &target_server, .io = io, .state = &target_state }});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    const cross_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/start-cross", .{redirect_port});
+    const same_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/start-same", .{redirect_port});
+    const plain_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/start-plain", .{redirect_port});
+    const extra_headers = [_]std.http.Header{.{ .name = "x-token", .value = "custom-secret" }};
+
+    var cross_err: ?anyerror = null;
+    var cross_body: ?[]u8 = null;
+    if (httpGetJson(a, io, &env, cross_url, &extra_headers)) |body| {
+        cross_body = body;
+    } else |err| {
+        cross_err = err;
+    }
+    var same_body: ?[]u8 = null;
+    if (httpGetJson(a, io, &env, same_url, &extra_headers)) |body| {
+        same_body = body;
+    } else |_| {}
+    var plain_body: ?[]u8 = null;
+    if (httpGetJson(a, io, &env, plain_url, &.{})) |body| {
+        plain_body = body;
+    } else |_| {}
+    redirect_thread.join();
+    target_thread.join();
+
+    try std.testing.expect(cross_body == null);
+    try std.testing.expectEqual(error.CrossOriginRedirectBlocked, cross_err.?);
+    try std.testing.expect(same_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, same_body.?, "same-ok") != null);
+    try std.testing.expect(plain_body != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_body.?, "target-model") != null);
+    try std.testing.expectEqual(@as(usize, 1), target_state.hits.load(.monotonic));
+    try std.testing.expect(!target_state.saw_token.load(.monotonic));
 }

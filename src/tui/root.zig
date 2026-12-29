@@ -947,6 +947,16 @@ fn trimSlashArg(text: []const u8, cmd_len: usize) []const u8 {
     return if (text.len > cmd_len) std.mem.trim(u8, text[cmd_len..], " \t") else "";
 }
 
+fn writeNamedErrorWithHint(st: *const SlashState, err: anyerror) !void {
+    if (st.submit.hintFor(err)) |hint| {
+        var msg: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&msg, "zpi: {s} — {s}\n", .{ @errorName(err), hint })) |line| {
+            return st.tc.writeStderr(line);
+        } else |_| {}
+    }
+    try writeNamedError(st.tc, err);
+}
+
 fn runArgSlashCallback(
     st: *const SlashState,
     cb: ?*const fn (*anyopaque, []const u8) anyerror!void,
@@ -955,7 +965,7 @@ fn runArgSlashCallback(
 ) !void {
     if (cb) |func| {
         st.tc.invalidate();
-        func(st.submit.context, arg) catch |err| try writeNamedError(st.tc, err);
+        func(st.submit.context, arg) catch |err| try writeNamedErrorWithHint(st, err);
     } else {
         try st.tc.writeStderr(unavailable_msg);
     }

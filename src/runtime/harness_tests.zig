@@ -1039,7 +1039,7 @@ test "session modes expose distinct tool sets and keep exit_plan in plan mode on
     try std.testing.expect(has(h.runtime.tools, "todo"));
     try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
 
-    h.setSessionMode(.plan);
+    try h.setSessionMode(.plan);
     try std.testing.expect(h.isPlanMode());
     try std.testing.expect(has(h.runtime.tools, "read"));
     try std.testing.expect(has(h.runtime.tools, "grep"));
@@ -1069,7 +1069,7 @@ test "session modes expose distinct tool sets and keep exit_plan in plan mode on
     const unmatched = try h.unmatchedToolPatterns(unmatched_arena.allocator(), "exit_plan");
     try std.testing.expectEqual(@as(usize, 0), unmatched.len);
 
-    h.setSessionMode(.read_only);
+    try h.setSessionMode(.read_only);
     try std.testing.expect(h.isReadOnlyMode());
     try std.testing.expect(has(h.runtime.tools, "read"));
     try std.testing.expect(has(h.runtime.tools, "grep"));
@@ -1086,7 +1086,7 @@ test "session modes expose distinct tool sets and keep exit_plan in plan mode on
     try std.testing.expect(!has(h.runtime.tools, "subagent"));
     try std.testing.expect(!has(h.runtime.tools, "code_exec"));
 
-    h.setPlanMode(false);
+    try h.setPlanMode(false);
     try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
     try std.testing.expect(has(h.runtime.tools, "write"));
     try std.testing.expect(has(h.runtime.tools, "bash"));
@@ -1191,7 +1191,7 @@ test "unattended full access sets fail-stop, auto-approves plan exit, and audits
     try std.testing.expect(h.runtime.fail_stop_on_denial);
 
     // exit_plan in unattended mode auto-approves and leaves Plan Mode.
-    h.setSessionMode(.plan);
+    try h.setSessionMode(.plan);
     var exit_plan_tool: ?agent.Tool = null;
     for (h.runtime.tools) |tool| {
         if (std.mem.eql(u8, tool.definition.name, "exit_plan")) exit_plan_tool = tool;
@@ -1269,17 +1269,17 @@ test "unattended full access restores sandbox after leaving read-only mode" {
     defer h.deinit();
 
     const backend_available = if (zpi.sandbox.detectBackend(io, .auto)) |_| true else |_| false;
-    h.setSessionMode(.read_only);
+    try h.setSessionMode(.read_only);
     try std.testing.expect(h.isReadOnlyMode());
     if (backend_available) {
         try std.testing.expectEqual(zpi.sandbox.Mode.read_only, h.sandbox.mode);
         try std.testing.expect(!h.full_access);
     }
-    h.setSessionMode(.plan);
+    try h.setSessionMode(.plan);
     try std.testing.expect(h.isPlanMode());
     try std.testing.expectEqual(zpi.sandbox.Mode.off, h.sandbox.mode);
     try std.testing.expect(h.full_access);
-    h.setSessionMode(.default);
+    try h.setSessionMode(.default);
     try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
     try std.testing.expectEqual(zpi.sandbox.Mode.off, h.sandbox.mode);
     try std.testing.expect(h.full_access);
@@ -1305,4 +1305,741 @@ test "unattended full access restores sandbox after leaving read-only mode" {
     const written = try std.Io.Dir.cwd().readFileAlloc(io, outside_path, a, .limited(64));
     defer a.free(written);
     try std.testing.expectEqualStrings("restored", written);
+}
+
+test "plan and read-only modes block host-side mutations while allowing read-only commands" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const target_file = try std.fs.path.join(a, &.{ root, "rewind.txt" });
+    defer a.free(target_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try h.checkpoints.beginTurn(a, "Edit rewind", null);
+    try h.checkpoints.recordBeforeWrite(a, io, root, "rewind.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    h.checkpoints.commitTurn(a);
+
+    var scratch_arena = std.heap.ArenaAllocator.init(a);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    // Default mode expands @git refs, runs shell, and can rewind.
+    const expanded = (try h.preparePrompt(scratch, "@git:diff check", "test")).?;
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "<git-diff") != null);
+
+    try h.setSessionMode(.plan);
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.gitDiff(a, ""));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.rewind(a, "last"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.rewind(a, "1"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.rewind(a, "last --branch"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.executeUserShell(a, "touch plan_shell.txt", null));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.submit("/goal --verify \"touch plan_goal.txt\" Plan goal"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.exportMarkdown(a, "plan-export.md"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.runPluginCommand(a, "missing", "", null, null));
+    const list = try h.rewind(a, "list");
+    defer a.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, "File Checkpoints") != null);
+    const diff = try h.rewind(a, "diff");
+    defer a.free(diff);
+    try std.testing.expect(diff.len > 0);
+    const after_plan = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(after_plan);
+    try std.testing.expectEqualStrings("after\n", after_plan);
+    const plan_prepared = (try h.preparePrompt(scratch, "@git:diff and @git:staged check", "test")).?;
+    try std.testing.expectEqualStrings("@git:diff and @git:staged check", plan_prepared);
+    const goal_status = try h.submit("/goal status");
+    try std.testing.expect(std.mem.indexOf(u8, goal_status.final_text, "No active or recent goal") != null);
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.runJobsCommand(a, "run touch plan_jobs.txt"));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "plan_shell.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "plan_goal.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "plan_jobs.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "plan-export.md", .{}));
+
+    try h.setSessionMode(.read_only);
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.gitDiff(a, ""));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.rewind(a, "last"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.runJobsCommand(a, "run touch ro_jobs.txt"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.executeUserShell(a, "touch ro_shell.txt", null));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.submit("/goal --verify \"touch ro_goal.txt\" RO goal"));
+    const ro_list = try h.rewind(a, "list");
+    defer a.free(ro_list);
+    try std.testing.expect(std.mem.indexOf(u8, ro_list, "File Checkpoints") != null);
+    const ro_diff = try h.rewind(a, "diff");
+    defer a.free(ro_diff);
+    const ro_prepared = (try h.preparePrompt(scratch, "@git:diff check", "test")).?;
+    try std.testing.expectEqualStrings("@git:diff check", ro_prepared);
+    const after_ro = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(after_ro);
+    try std.testing.expectEqualStrings("after\n", after_ro);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "ro_jobs.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "ro_shell.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "ro_goal.txt", .{}));
+
+    // Default still runs git diff and rewinds normally.
+    try h.setSessionMode(.default);
+    const default_diff = try h.gitDiff(a, "");
+    defer a.free(default_diff);
+    const msg = try h.rewind(a, "last");
+    defer a.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "[rewind:") != null);
+    const restored = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(restored);
+    try std.testing.expectEqualStrings("before\n", restored);
+}
+
+test "secure mode gates rewind and goal host commands with filesystem.write and process.exec and audits denials" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const target_file = try std.fs.path.join(a, &.{ root, "rewind.txt" });
+    defer a.free(target_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+    const audit_path = try std.fs.path.join(a, &.{ root, "secure-audit.jsonl" });
+    defer a.free(audit_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .security_mode = .secure,
+        .audit_log = audit_path,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try h.checkpoints.beginTurn(a, "Edit rewind", null);
+    try h.checkpoints.recordBeforeWrite(a, io, root, "rewind.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    h.checkpoints.commitTurn(a);
+
+    try std.testing.expectError(error.CapabilityDenied, h.rewind(a, "last"));
+    try std.testing.expectError(error.CapabilityDenied, h.submit("/goal --verify \"touch secure_goal.txt\" Secure goal"));
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(unchanged);
+    try std.testing.expectEqualStrings("after\n", unchanged);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "secure_goal.txt", .{}));
+    // Read-only checkpoint queries stay available in secure mode.
+    const list = try h.rewind(a, "list");
+    defer a.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, "File Checkpoints") != null);
+
+    const audit = try std.Io.Dir.cwd().readFileAlloc(io, audit_path, a, .limited(64 * 1024));
+    defer a.free(audit);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"capability\":\"filesystem.write\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"capability\":\"process.exec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"decision\":\"deny\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"reason\":\"missing-grant\"") != null);
+
+    // Explicit filesystem.write grant allows secure rewind.
+    const allowed_audit_path = try std.fs.path.join(a, &.{ root, "secure-allowed-audit.jsonl" });
+    defer a.free(allowed_audit_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+    const allowed = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .security_mode = .secure,
+        .audit_log = allowed_audit_path,
+        .allow_capabilities = &.{.filesystem_write},
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer allowed.deinit();
+    try allowed.checkpoints.beginTurn(a, "Edit rewind allowed", null);
+    try allowed.checkpoints.recordBeforeWrite(a, io, root, "rewind.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    allowed.checkpoints.commitTurn(a);
+    const rewind_msg = try allowed.rewind(a, "last");
+    defer a.free(rewind_msg);
+    try std.testing.expect(std.mem.indexOf(u8, rewind_msg, "[rewind:") != null);
+    const restored = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(restored);
+    try std.testing.expectEqualStrings("before\n", restored);
+    const allowed_audit = try std.Io.Dir.cwd().readFileAlloc(io, allowed_audit_path, a, .limited(64 * 1024));
+    defer a.free(allowed_audit);
+    try std.testing.expect(std.mem.indexOf(u8, allowed_audit, "\"capability\":\"filesystem.write\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, allowed_audit, "\"decision\":\"allow\"") != null);
+}
+
+test "plan/read-only whitelists and code bridge only trust builtin tools" {
+    const Stub = struct {
+        fn run(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "" };
+        }
+    };
+    const ext_web_fetch: agent.Tool = .{
+        .definition = .{ .name = "web_fetch", .description = "ext", .parameters = .null },
+        .capability = .extension_load,
+        .source = .typescript,
+        .read_only_concurrent = true,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(ext_web_fetch));
+    try std.testing.expect(!Harness.isReadOnlyModeSafeTool(ext_web_fetch));
+    const ext_todo: agent.Tool = .{
+        .definition = .{ .name = "todo", .description = "ext", .parameters = .null },
+        .capability = .extension_load,
+        .source = .typescript,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(ext_todo));
+    const ext_exit_plan: agent.Tool = .{
+        .definition = .{ .name = "exit_plan", .description = "ext", .parameters = .null },
+        .capability = .extension_load,
+        .source = .typescript,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(ext_exit_plan));
+    const ext_read: agent.Tool = .{
+        .definition = .{ .name = "read", .description = "ext", .parameters = .null },
+        .capability = .extension_load,
+        .source = .typescript,
+        .read_only_concurrent = true,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(ext_read));
+    try std.testing.expect(!Harness.isReadOnlyModeSafeTool(ext_read));
+    try std.testing.expect(!zpi.code_mode.isBridgeAllowedTool(ext_read));
+
+    const builtin_web_fetch: agent.Tool = .{
+        .definition = .{ .name = "web_fetch", .description = "builtin", .parameters = .null },
+        .capability = .network_connect,
+        .source = .builtin_tool,
+        .builtin = true,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(Harness.isPlanModeSafeTool(builtin_web_fetch));
+    try std.testing.expect(Harness.isReadOnlyModeSafeTool(builtin_web_fetch));
+    const wrapped_builtin: agent.Tool = .{
+        .definition = .{ .name = "read", .description = "wrapped", .parameters = .null },
+        .capability = .filesystem_read,
+        .source = .builtin_tool,
+        .builtin = true,
+        .read_only_concurrent = true,
+        .execute = zpi.extension_tools.Entry.execute,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(wrapped_builtin));
+    try std.testing.expect(!Harness.isReadOnlyModeSafeTool(wrapped_builtin));
+    const builtin_read: agent.Tool = .{
+        .definition = .{ .name = "read", .description = "builtin", .parameters = .null },
+        .capability = .filesystem_read,
+        .source = .builtin_tool,
+        .builtin = true,
+        .read_only_concurrent = true,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(Harness.isPlanModeSafeTool(builtin_read));
+    try std.testing.expect(Harness.isReadOnlyModeSafeTool(builtin_read));
+    try std.testing.expect(zpi.code_mode.isBridgeAllowedTool(builtin_read));
+    const mcp_read: agent.Tool = .{
+        .definition = .{ .name = "mcp__srv__read", .description = "mcp", .parameters = .null },
+        .capability = .mcp_start,
+        .source = .mcp,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(zpi.code_mode.isBridgeAllowedTool(mcp_read));
+    try std.testing.expect(!Harness.isPlanModeSafeTool(mcp_read));
+    try std.testing.expect(!Harness.isReadOnlyModeSafeTool(mcp_read));
+}
+
+test "secure rewind authorizes every canonical target path and an explicit deny blocks all writes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const secret_dir = try std.fs.path.join(a, &.{ root, "secret" });
+    defer a.free(secret_dir);
+    try std.Io.Dir.cwd().createDirPath(io, secret_dir);
+    const keep_path = try std.fs.path.join(a, &.{ root, "keep.txt" });
+    defer a.free(keep_path);
+    const secret_path = try std.fs.path.join(a, &.{ secret_dir, "data.txt" });
+    defer a.free(secret_path);
+    const secret_new_path = try std.fs.path.join(a, &.{ secret_dir, "new.txt" });
+    defer a.free(secret_new_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keep_path, .data = "keep-before\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = secret_path, .data = "secret-before\n" });
+
+    const policy_json = try std.fmt.allocPrint(a,
+        \\{{"version":1,"grants":[
+        \\  {{"capability":"filesystem.write","effect":"allow","target":{{"kind":"path","value":"{s}","match":"subtree"}}}},
+        \\  {{"capability":"filesystem.write","effect":"deny","target":{{"kind":"path","value":"{s}","match":"subtree"}}}}
+        \\]}}
+    , .{ root, secret_dir });
+    defer a.free(policy_json);
+    const policy_path = try std.fs.path.join(a, &.{ root, "deny-policy.json" });
+    defer a.free(policy_path);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, policy_path, .{ .exclusive = true, .permissions = try @import("platform").filesystem.privatePermissions() });
+        defer f.close(io);
+        try @import("platform").filesystem.restrictPrivate(f);
+        try f.writeStreamingAll(io, policy_json);
+    }
+    const audit_path = try std.fs.path.join(a, &.{ root, "deny-audit.jsonl" });
+    defer a.free(audit_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .security_mode = .secure,
+        .security_policy_file = policy_path,
+        .audit_log = audit_path,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try h.checkpoints.beginTurn(a, "Edit keep and secret", null);
+    try h.checkpoints.recordBeforeWrite(a, io, root, "keep.txt");
+    try h.checkpoints.recordBeforeWrite(a, io, root, "secret/data.txt");
+    try h.checkpoints.recordBeforeWrite(a, io, root, "secret/new.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keep_path, .data = "keep-after\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = secret_path, .data = "secret-after\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = secret_new_path, .data = "created\n" });
+    h.checkpoints.commitTurn(a);
+
+    try std.testing.expectError(error.CapabilityDenied, h.rewind(a, "last"));
+    const keep_after = try std.Io.Dir.cwd().readFileAlloc(io, keep_path, a, .limited(64));
+    defer a.free(keep_after);
+    try std.testing.expectEqualStrings("keep-after\n", keep_after);
+    const secret_after = try std.Io.Dir.cwd().readFileAlloc(io, secret_path, a, .limited(64));
+    defer a.free(secret_after);
+    try std.testing.expectEqualStrings("secret-after\n", secret_after);
+    const new_after = try std.Io.Dir.cwd().readFileAlloc(io, secret_new_path, a, .limited(64));
+    defer a.free(new_after);
+    try std.testing.expectEqualStrings("created\n", new_after);
+    const audit = try std.Io.Dir.cwd().readFileAlloc(io, audit_path, a, .limited(64 * 1024));
+    defer a.free(audit);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"capability\":\"filesystem.write\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"reason\":\"explicit-deny\"") != null);
+}
+
+test "secure rewind canonicalizes a symlinked workspace root for path authorization" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const real_ws = try std.fs.path.join(a, &.{ base, "real-ws" });
+    defer a.free(real_ws);
+    try std.Io.Dir.cwd().createDirPath(io, real_ws);
+    const link_ws = try std.fs.path.join(a, &.{ base, "link-ws" });
+    defer a.free(link_ws);
+    try std.Io.Dir.cwd().symLink(io, real_ws, link_ws, .{ .is_directory = true });
+    const file_path = try std.fs.path.join(a, &.{ real_ws, "note.txt" });
+    defer a.free(file_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = "before\n" });
+
+    const policy_json = try std.fmt.allocPrint(a,
+        \\{{"version":1,"grants":[
+        \\  {{"capability":"filesystem.write","effect":"allow","target":{{"kind":"path","value":"{s}","match":"subtree"}}}}
+        \\]}}
+    , .{real_ws});
+    defer a.free(policy_json);
+    const policy_path = try std.fs.path.join(a, &.{ base, "symlink-policy.json" });
+    defer a.free(policy_path);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, policy_path, .{ .exclusive = true, .permissions = try @import("platform").filesystem.privatePermissions() });
+        defer f.close(io);
+        try @import("platform").filesystem.restrictPrivate(f);
+        try f.writeStreamingAll(io, policy_json);
+    }
+    const audit_path = try std.fs.path.join(a, &.{ base, "symlink-audit.jsonl" });
+    defer a.free(audit_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = link_ws,
+        .sandbox_mode = .off,
+        .security_mode = .secure,
+        .security_policy_file = policy_path,
+        .audit_log = audit_path,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try h.checkpoints.beginTurn(a, "Edit through symlink", null);
+    try h.checkpoints.recordBeforeWrite(a, io, link_ws, "note.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = "after\n" });
+    h.checkpoints.commitTurn(a);
+
+    const msg = try h.rewind(a, "last");
+    defer a.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "[rewind:") != null);
+    const restored = try std.Io.Dir.cwd().readFileAlloc(io, file_path, a, .limited(64));
+    defer a.free(restored);
+    try std.testing.expectEqualStrings("before\n", restored);
+}
+
+test "rewind refuses workspace mutations when the OS sandbox is read-only" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const target_file = try std.fs.path.join(a, &.{ root, "note.txt" });
+    defer a.free(target_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try h.checkpoints.beginTurn(a, "Edit note", null);
+    try h.checkpoints.recordBeforeWrite(a, io, root, "note.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    h.checkpoints.commitTurn(a);
+
+    h.sandbox.mode = .read_only;
+    try std.testing.expectError(error.SandboxWriteDenied, h.rewind(a, "last"));
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(unchanged);
+    try std.testing.expectEqualStrings("after\n", unchanged);
+
+    h.sandbox.mode = .off;
+    const msg = try h.rewind(a, "last");
+    defer a.free(msg);
+    const restored = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(restored);
+    try std.testing.expectEqualStrings("before\n", restored);
+}
+
+test "restricted mode switches are refused while background jobs run" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const started = try h.runJobsCommand(a, "run sleep 30");
+    defer a.free(started);
+    try std.testing.expect(std.mem.indexOf(u8, started, "Started background job") != null);
+    try std.testing.expect(h.bgRunningCount() > 0);
+
+    try std.testing.expectError(error.BackgroundTasksActive, h.setSessionMode(.plan));
+    try std.testing.expectError(error.BackgroundTasksActive, h.setPlanMode(true));
+    try std.testing.expectError(error.BackgroundTasksActive, h.setSessionMode(.read_only));
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
+    try std.testing.expect(h.isPlanMode() == false);
+
+    const killed = try h.runJobsCommand(a, "kill all");
+    defer a.free(killed);
+    var waited: usize = 0;
+    while (h.bgRunningCount() > 0 and waited < 500) : (waited += 1) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.bgRunningCount());
+    try h.setSessionMode(.plan);
+    try std.testing.expect(h.isPlanMode());
+}
+
+test "failed resume preparation leaves active session and mode unchanged, and successful resume reconciles history" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const s1_path = try std.fs.path.join(a, &.{ root, "active.jsonl" });
+    defer a.free(s1_path);
+    const bad_path = try std.fs.path.join(a, &.{ root, "orphan.jsonl" });
+    defer a.free(bad_path);
+    const pending_path = try std.fs.path.join(a, &.{ root, "pending.jsonl" });
+    defer a.free(pending_path);
+
+    try zpi.session.writeTranscript(a, io, s1_path, root, &.{
+        .{ .role = .user, .content = &.{.{ .text = "active marker" }} },
+    });
+    try zpi.session.writeTranscript(a, io, bad_path, root, &.{
+        .{ .role = .tool_result, .content = &.{.{ .text = "orphan result" }}, .tool_call_id = "call-orphan", .tool_name = "read" },
+    });
+    try zpi.session.writeTranscript(a, io, pending_path, root, &.{
+        .{ .role = .user, .content = &.{.{ .text = "run tool" }} },
+        .{ .role = .assistant, .content = &.{.{ .tool_call = .{ .id = "call-1", .name = "read", .arguments = .{ .object = .empty } } }} },
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session = s1_path,
+        .session_dir = root,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try h.setSessionMode(.plan);
+    const before_selection = h.snapshotModelConfig();
+    const before_stats = try h.sessionStats();
+    try std.testing.expectError(error.OrphanToolResult, h.resumeSessionForWorkspace(bad_path, root));
+    const after_stats = try h.sessionStats();
+    try std.testing.expectEqualStrings(s1_path, after_stats.file_path.?);
+    try std.testing.expectEqual(before_stats.total_messages, after_stats.total_messages);
+    try std.testing.expectEqual(harness_mod.SessionMode.plan, h.session_mode);
+    try std.testing.expectEqualStrings(before_selection.selection.provider, h.selection.provider);
+    try std.testing.expectEqualStrings(before_selection.selection.model, h.selection.model);
+    try std.testing.expectError(error.OrphanToolResult, h.prepareResumeSessionForWorkspace(bad_path, root));
+
+    // Preparing a resume that would repair a dangling tool call must not persist
+    // anything until commit; a later validation failure leaves the file intact.
+    const pending_before = try std.Io.Dir.cwd().readFileAlloc(io, pending_path, a, .limited(64 * 1024));
+    defer a.free(pending_before);
+    {
+        var staged = try h.prepareResumeSessionForWorkspace(pending_path, root);
+        staged.deinit();
+    }
+    const pending_after = try std.Io.Dir.cwd().readFileAlloc(io, pending_path, a, .limited(64 * 1024));
+    defer a.free(pending_after);
+    try std.testing.expectEqualSlices(u8, pending_before, pending_after);
+
+    // Successful resume commits the reconciled history (missing tool result appended).
+    _ = try h.resumeSessionForWorkspace(pending_path, root);
+    try std.testing.expectEqualStrings(pending_path, (try h.sessionStats()).file_path.?);
+    const projected = try h.store.projectedActivePath(a);
+    defer a.free(projected);
+    var saw_tool_result = false;
+    for (projected) |entry| {
+        if (entry.message.tool_call_id) |call_id| {
+            if (std.mem.eql(u8, call_id, "call-1") and entry.message.role == .tool_result) saw_tool_result = true;
+        }
+    }
+    try std.testing.expect(saw_tool_result);
+}
+
+test "failed resume commit restores torn target tail byte-for-byte" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const models_path = try std.fs.path.join(a, &.{ root, "models.json" });
+    defer a.free(models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+        ,
+    });
+    const active_path = try std.fs.path.join(a, &.{ root, "active.jsonl" });
+    defer a.free(active_path);
+    const target_path = try std.fs.path.join(a, &.{ root, "torn-target.jsonl" });
+    defer a.free(target_path);
+    try zpi.session.writeTranscript(a, io, active_path, root, &.{
+        .{ .role = .user, .content = &.{.{ .text = "active marker" }} },
+    });
+    try zpi.session.writeTranscript(a, io, target_path, root, &.{
+        .{ .role = .user, .content = &.{.{ .text = "run tool" }} },
+        .{ .role = .assistant, .content = &.{.{ .tool_call = .{ .id = "call-1", .name = "read", .arguments = .{ .object = .empty } } }} },
+    });
+    const torn_tail = "{\"type\":\"message\",\"torn\":";
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, target_path, .{ .mode = .read_write });
+        defer file.close(io);
+        const len = try file.length(io);
+        try file.writePositionalAll(io, torn_tail, len);
+    }
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(before);
+    try std.testing.expect(std.mem.endsWith(u8, before, torn_tail));
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("ZPI_MODELS_FILE", models_path);
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session = active_path,
+        .session_dir = root,
+        .provider = "fixture",
+        .model = "m",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    var staged = try h.prepareResumeSessionForWorkspace(target_path, root);
+    defer staged.deinit();
+    staged.next_store.failed = true;
+    try std.testing.expectError(error.SessionWriteFailed, staged.commit());
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+    const stats = try h.sessionStats();
+    try std.testing.expectEqualStrings(active_path, stats.file_path.?);
+}
+
+test "resume replay allocation failure leaves active session and target unchanged" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const models_path = try std.fs.path.join(a, &.{ root, "models.json" });
+    defer a.free(models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","models":[{"id":"m"}]}}}
+        ,
+    });
+    const active_path = try std.fs.path.join(a, &.{ root, "active.jsonl" });
+    defer a.free(active_path);
+    const target_path = try std.fs.path.join(a, &.{ root, "replay-target.jsonl" });
+    defer a.free(target_path);
+    try zpi.session.writeTranscript(a, io, active_path, root, &.{
+        .{ .role = .user, .content = &.{.{ .text = "active marker" }} },
+    });
+    try zpi.session.writeTranscript(a, io, target_path, root, &.{
+        .{ .role = .user, .content = &.{.{ .text = "replay marker" }} },
+        .{ .role = .assistant, .content = &.{.{ .tool_call = .{ .id = "call-1", .name = "read", .arguments = .{ .object = .empty } } }} },
+    });
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(before);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("ZPI_MODELS_FILE", models_path);
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session = active_path,
+        .session_dir = root,
+        .provider = "fixture",
+        .model = "m",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    {
+        var staged = try h.prepareResumeSessionForWorkspace(target_path, root);
+        defer staged.deinit();
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, staged.commitWithReplay(failing.allocator()));
+    }
+    const after_failure = try std.Io.Dir.cwd().readFileAlloc(io, target_path, a, .limited(64 * 1024));
+    defer a.free(after_failure);
+    try std.testing.expectEqualSlices(u8, before, after_failure);
+    try std.testing.expectEqualStrings(active_path, h.store.file_path.?);
+
+    var staged = try h.prepareResumeSessionForWorkspace(target_path, root);
+    defer staged.deinit();
+    const committed = try staged.commitWithReplay(a);
+    defer a.free(committed.replay.?);
+    try std.testing.expectEqualStrings(target_path, h.store.file_path.?);
+    var saw_user = false;
+    var saw_repair = false;
+    for (committed.replay.?) |entry| {
+        if (entry.message.role == .user) {
+            for (entry.message.content) |part| switch (part) {
+                .text => |text| if (std.mem.eql(u8, text, "replay marker")) {
+                    saw_user = true;
+                },
+                else => {},
+            };
+        }
+        if (entry.message.role == .tool_result) {
+            if (entry.message.tool_call_id) |call_id| {
+                if (std.mem.eql(u8, call_id, "call-1")) saw_repair = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_user);
+    try std.testing.expect(saw_repair);
 }

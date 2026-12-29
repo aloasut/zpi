@@ -1215,7 +1215,13 @@ pub const CliAdapter = struct {
             try self.commandReportText("Usage: /plan [on|off|toggle|status]\n");
             return;
         };
-        h.setPlanMode(next_state);
+        h.setPlanMode(next_state) catch |err| {
+            if (err == error.BackgroundTasksActive) {
+                try self.commandReportText("Cannot switch modes while background jobs are running; finish or stop them first.\n");
+                return;
+            }
+            return err;
+        };
         try self.commandReportText(if (next_state)
             "[plan: enabled (read-only tools only: read/grep/find/ls/web/todo/ask_user). Run `/plan off` when ready to execute.]\n"
         else
