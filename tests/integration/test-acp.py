@@ -67,6 +67,42 @@ class Provider(BaseHTTPRequestHandler):
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"content": "mcp ok: pong:hi"}, "finish_reason": "stop"}], "usage": usage},
                 ]
+        elif isinstance(last_user, str) and "plan approval" in last_user:
+            reject = "reject" in last_user
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            tool_names = [t["function"]["name"] for t in request.get("tools", [])]
+            if not turn_results:
+                assert "exit_plan" in tool_names, tool_names
+                assert "write" not in tool_names, tool_names
+                assert not any(name.startswith("mcp__") for name in tool_names), tool_names
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-exit-plan-1", "type": "function",
+                        "function": {"name": "exit_plan", "arguments": json.dumps({"plan": "1. Write out.txt with approved content"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            elif reject:
+                assert "Plan rejected" in turn_results[-1]["content"], turn_results
+                assert "write" not in tool_names, tool_names
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "still planning after reject"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+            else:
+                assert "Plan approved" in turn_results[0]["content"], turn_results
+                assert "write" in tool_names, tool_names
+                assert "exit_plan" not in tool_names, tool_names
+                if len(turn_results) == 1:
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0, "id": "acp-write-2", "type": "function",
+                            "function": {"name": "write", "arguments": json.dumps({"path": "out.txt", "content": "approved-plan-write\n"})},
+                        }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                    ]
+                else:
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"content": "plan executed"}, "finish_reason": "stop"}], "usage": usage},
+                    ]
         elif not tool_results:
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": "Reading "}, "finish_reason": None}]},
@@ -372,6 +408,120 @@ def main():
             })
             assert mcp_turn2["result"]["stopReason"] == "end_turn", mcp_turn2
 
+            # --- Plan approval (ExitPlanMode) in Plan Mode ---
+            plan_sid = acp.call("session/new", {
+                "cwd": str(root),
+                "mcpServers": [{
+                    "name": "antumi",
+                    "command": sys.executable,
+                    "args": [str(mcp_script)],
+                    "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+                }],
+            })["result"]["sessionId"]
+            set_plan = acp.call("session/set_mode", {"sessionId": plan_sid, "modeId": "plan"})
+            assert "result" in set_plan, set_plan
+            pid_plan = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_plan, "method": "session/prompt", "params": {
+                "sessionId": plan_sid,
+                "prompt": [{"type": "text", "text": "plan approval approve"}],
+            }})
+            plan_perm = None
+            plan_modes = []
+            plan_texts = []
+            plan_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_plan and "result" in msg:
+                    plan_final = msg["result"]
+                    break
+                if msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "current_mode_update":
+                        plan_modes.append(upd["currentModeId"])
+                    elif upd.get("sessionUpdate") == "agent_message_chunk":
+                        plan_texts.append(upd["content"]["text"])
+                elif msg.get("method") == "session/request_permission":
+                    assert plan_perm is None, msg
+                    plan_perm = msg
+                    tc = msg["params"]["toolCall"]
+                    assert tc["title"] == "ExitPlanMode", tc
+                    assert tc["status"] == "pending", tc
+                    assert isinstance(tc.get("toolCallId"), str) and tc["toolCallId"], tc
+                    content_text = next(
+                        entry["content"]["text"]
+                        for entry in tc["content"]
+                        if entry["type"] == "content" and entry["content"]["type"] == "text"
+                    )
+                    assert "Write out.txt with approved content" in content_text, tc
+                    assert tc["rawInput"]["plan"] == content_text, tc
+                    assert [o["optionId"] for o in msg["params"]["options"]] == ["plan_approve", "plan_reject"], msg
+                    assert [o["kind"] for o in msg["params"]["options"]] == ["allow_once", "reject_once"], msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "plan_approve"},
+                    }})
+                else:
+                    raise AssertionError(msg)
+            assert plan_perm is not None, "expected plan approval permission request"
+            assert plan_final["stopReason"] == "end_turn", plan_final
+            assert plan_modes and plan_modes[-1] == "default", plan_modes
+            assert "plan executed" in "".join(plan_texts), plan_texts
+            assert (root / "out.txt").read_text() == "approved-plan-write\n"
+
+            # Rejected plan stays in Plan Mode and does not switch modes.
+            assert "result" in acp.call("session/set_mode", {"sessionId": plan_sid, "modeId": "plan"})
+            pid_rej = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_rej, "method": "session/prompt", "params": {
+                "sessionId": plan_sid,
+                "prompt": [{"type": "text", "text": "plan approval reject"}],
+            }})
+            rej_perm = None
+            rej_modes = []
+            rej_texts = []
+            rej_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_rej and "result" in msg:
+                    rej_final = msg["result"]
+                    break
+                if msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "current_mode_update":
+                        rej_modes.append(upd["currentModeId"])
+                    elif upd.get("sessionUpdate") == "agent_message_chunk":
+                        rej_texts.append(upd["content"]["text"])
+                elif msg.get("method") == "session/request_permission":
+                    assert rej_perm is None, msg
+                    rej_perm = msg
+                    assert msg["params"]["toolCall"]["title"] == "ExitPlanMode", msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "plan_reject"},
+                    }})
+                else:
+                    raise AssertionError(msg)
+            assert rej_perm is not None, "expected rejected plan approval request"
+            assert rej_final["stopReason"] == "end_turn", rej_final
+            assert "default" not in rej_modes, rej_modes
+            assert "still planning after reject" in "".join(rej_texts), rej_texts
+            assert (root / "out.txt").read_text() == "approved-plan-write\n"
+            # Still in Plan Mode: next turn sees plan tools, not write.
+            check = acp.call("session/prompt", {
+                "sessionId": plan_sid,
+                "prompt": [{"type": "text", "text": "check tools"}],
+            })
+            assert check["result"]["stopReason"] == "end_turn", check
+            plan_tools_now = [t["function"]["name"] for t in server.requests[-1].get("tools", [])]
+            assert "exit_plan" in plan_tools_now and "write" not in plan_tools_now, plan_tools_now
+
+            # session/new resets mode to default instead of inheriting Plan Mode.
+            reset_sess = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            reset_sid = reset_sess["result"]["sessionId"]
+            assert reset_sess["result"]["modes"]["currentModeId"] == "default", reset_sess
+            reset_config = {option["id"]: option for option in reset_sess["result"]["configOptions"]}
+            assert reset_config["mode"]["currentValue"] == "default", reset_config
+            assert [o["value"] for o in reset_config["mode"]["options"]] == ["default", "plan"], reset_config
+
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
@@ -410,6 +560,55 @@ def main():
             assert saw_perm, "expected session/request_permission in --security secure mode"
             assert s_final["stopReason"] == "end_turn", s_final
             assert (root / "out.txt").read_text() == "written-via-acp\n"
+
+            # Secure mode gates capability approvals separately from ExitPlanMode.
+            secure_plan = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            secure_plan_sid = secure_plan["result"]["sessionId"]
+            assert "result" in acp.call("session/set_mode", {"sessionId": secure_plan_sid, "modeId": "plan"})
+            pid_sp = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_sp, "method": "session/prompt", "params": {
+                "sessionId": secure_plan_sid,
+                "prompt": [{"type": "text", "text": "plan approval approve"}],
+            }})
+            sp_plan_perm = None
+            sp_cap_titles = []
+            sp_modes = []
+            sp_texts = []
+            sp_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_sp and "result" in msg:
+                    sp_final = msg["result"]
+                    break
+                if msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "current_mode_update":
+                        sp_modes.append(upd["currentModeId"])
+                    elif upd.get("sessionUpdate") == "agent_message_chunk":
+                        sp_texts.append(upd["content"]["text"])
+                elif msg.get("method") == "session/request_permission":
+                    tc = msg["params"]["toolCall"]
+                    if tc["title"] == "ExitPlanMode":
+                        assert sp_plan_perm is None, msg
+                        sp_plan_perm = msg
+                        assert [o["optionId"] for o in msg["params"]["options"]] == ["plan_approve", "plan_reject"], msg
+                        acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                            "outcome": {"outcome": "selected", "optionId": "plan_approve"},
+                        }})
+                    else:
+                        sp_cap_titles.append(tc["title"])
+                        acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                            "outcome": {"outcome": "selected", "optionId": "allow_always"},
+                        }})
+                else:
+                    raise AssertionError(msg)
+            assert sp_plan_perm is not None, "expected ExitPlanMode permission request"
+            assert "filesystem_read" in sp_cap_titles, sp_cap_titles
+            assert sp_final["stopReason"] == "end_turn", sp_final
+            assert sp_modes and sp_modes[-1] == "default", sp_modes
+            assert "plan executed" in "".join(sp_texts), sp_texts
+            assert (root / "out.txt").read_text() == "approved-plan-write\n"
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode

@@ -234,6 +234,56 @@ pub fn makeAskUserTool(a: std.mem.Allocator, ctx: *AskToolContext) !agent.Tool {
     };
 }
 
+pub const PlanApprovalOutcome = enum { approved, rejected, cancelled, unavailable };
+
+pub const PlanApprovalFn = *const fn (?*anyopaque, []const u8, std.mem.Allocator, ?model.Cancel) anyerror!PlanApprovalOutcome;
+
+pub const ExitPlanContext = struct {
+    approve_fn: ?PlanApprovalFn = null,
+    approve_context: ?*anyopaque = null,
+};
+
+pub fn makeExitPlanTool(a: std.mem.Allocator, ctx: *ExitPlanContext) !agent.Tool {
+    const schema_json =
+        \\{"type":"object","properties":{"plan":{"type":"string","minLength":1,"maxLength":65536,"description":"Full implementation plan to present to the user for approval"}},"required":["plan"],"additionalProperties":false}
+    ;
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, schema_json, .{ .allocate = .alloc_always });
+    return .{
+        .definition = .{
+            .name = "exit_plan",
+            .description = "Present your completed plan to the user for approval and leave Plan Mode. Only available in Plan Mode. Pass the full plan text in `plan`. If the user approves, Plan Mode is disabled and you can start editing files and running commands; if rejected, stay in Plan Mode and revise the plan.",
+            .parameters = parsed,
+        },
+        .capability = .filesystem_read,
+        .builtin = true,
+        .context = ctx,
+        .execute = executeExitPlan,
+    };
+}
+
+fn executeExitPlan(raw_ctx: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
+    const ectx: *ExitPlanContext = @ptrCast(@alignCast(raw_ctx.?));
+    if (args != .object) return error.ExpectedObject;
+    const plan_val = args.object.get("plan") orelse return error.MissingArgument;
+    if (plan_val != .string or plan_val.string.len == 0 or plan_val.string.len > 65536) return error.InvalidPlan;
+    const approve_fn = ectx.approve_fn orelse {
+        return .{
+            .text = "exit_plan is unavailable in this mode; stay in plan mode and present the plan in your reply.",
+            .is_error = true,
+        };
+    };
+    const outcome = approve_fn(ectx.approve_context, plan_val.string, ctx.allocator, ctx.cancel) catch |err| switch (err) {
+        error.Canceled => return .{ .text = "Plan approval was cancelled; stay in plan mode.", .is_error = true },
+        else => return err,
+    };
+    return switch (outcome) {
+        .approved => .{ .text = "Plan approved. Plan Mode is now off; proceed with implementation." },
+        .rejected => .{ .text = "Plan rejected; stay in plan mode. Revise the plan and ask the user again.", .is_error = true },
+        .cancelled => .{ .text = "Plan approval was cancelled; stay in plan mode.", .is_error = true },
+        .unavailable => .{ .text = "Plan approval is unavailable in this mode; stay in plan mode and present the plan in your reply.", .is_error = true },
+    };
+}
+
 fn executeTodo(raw_ctx: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     const tctx: *TodoToolContext = @ptrCast(@alignCast(raw_ctx.?));
     if (args != .object) return error.ExpectedObject;
@@ -322,4 +372,38 @@ test "TodoStore footer summary truncates CJK labels on valid UTF-8 boundaries" {
         try std.testing.expect(summary.len > 0);
         try std.testing.expect(std.unicode.utf8ValidateSlice(summary));
     }
+}
+
+test "exit_plan tool reports unavailable, rejected, and approved outcomes" {
+    const a = std.testing.allocator;
+    var ctx: ExitPlanContext = .{};
+    const tool = try makeExitPlanTool(a, &ctx);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"plan\":\"1. edit note.txt\"}", .{});
+    defer parsed.deinit();
+    const tool_ctx: agent.ToolContext = .{ .allocator = a, .io = std.testing.io, .cwd = "." };
+
+    const unavailable = try tool.execute(tool.context, tool_ctx, parsed.value);
+    try std.testing.expect(unavailable.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, unavailable.text, "unavailable") != null);
+
+    const Stub = struct {
+        var outcome: PlanApprovalOutcome = .rejected;
+        var seen: [64]u8 = undefined;
+        var seen_len: usize = 0;
+        fn approve(_: ?*anyopaque, plan: []const u8, _: std.mem.Allocator, _: ?model.Cancel) anyerror!PlanApprovalOutcome {
+            seen_len = @min(plan.len, seen.len);
+            @memcpy(seen[0..seen_len], plan[0..seen_len]);
+            return outcome;
+        }
+    };
+    ctx.approve_fn = Stub.approve;
+    const rejected = try tool.execute(tool.context, tool_ctx, parsed.value);
+    try std.testing.expect(rejected.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, rejected.text, "stay in plan") != null);
+    try std.testing.expectEqualStrings("1. edit note.txt", Stub.seen[0..Stub.seen_len]);
+
+    Stub.outcome = .approved;
+    const approved = try tool.execute(tool.context, tool_ctx, parsed.value);
+    try std.testing.expect(!approved.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, approved.text, "Plan approved") != null);
 }

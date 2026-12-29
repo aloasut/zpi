@@ -25,6 +25,7 @@ const PermissionToolCall = struct {
     status: []const u8 = "in_progress",
     raw_input_command: ?[]const u8 = null,
     raw_input_truncated: bool = false,
+    plan_text: ?[]const u8 = null,
 };
 
 const PermissionOption = enum {
@@ -33,6 +34,8 @@ const PermissionOption = enum {
     allow_always,
     reject_once,
     reject_always,
+    plan_approve,
+    plan_reject,
     cancelled,
 };
 
@@ -41,6 +44,8 @@ const AllowedOptions = packed struct {
     allow_always: bool = false,
     reject_once: bool = true,
     reject_always: bool = false,
+    plan_approve: bool = false,
+    plan_reject: bool = false,
 
     fn permits(self: AllowedOptions, opt: PermissionOption) bool {
         return switch (opt) {
@@ -48,6 +53,8 @@ const AllowedOptions = packed struct {
             .allow_always => self.allow_always,
             .reject_once => self.reject_once,
             .reject_always => self.reject_always,
+            .plan_approve => self.plan_approve,
+            .plan_reject => self.plan_reject,
             .cancelled => true,
             .pending => false,
         };
@@ -558,6 +565,7 @@ const Server = struct {
         const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
+        self.h.setPlanMode(false);
         _ = self.h.newSession() catch |err| {
             if (staged_mcp) |s| self.h.gpa.free(s);
             staged_owned = false;
@@ -630,6 +638,7 @@ const Server = struct {
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
         const next_id = try self.h.gpa.dupe(u8, path);
+        self.h.setPlanMode(false);
         _ = self.h.resumeSessionForWorkspace(path, requested_cwd) catch |err| {
             self.h.gpa.free(next_id);
             if (staged_mcp) |s| self.h.gpa.free(s);
@@ -940,6 +949,8 @@ const Server = struct {
             if (std.mem.eql(u8, option.string, "allow_always")) return .allow_always;
             if (std.mem.eql(u8, option.string, "reject_once")) return .reject_once;
             if (std.mem.eql(u8, option.string, "reject_always")) return .reject_always;
+            if (std.mem.eql(u8, option.string, "plan_approve")) return .plan_approve;
+            if (std.mem.eql(u8, option.string, "plan_reject")) return .plan_reject;
             return .reject_once;
         }
         return .reject_once;
@@ -997,12 +1008,14 @@ const Server = struct {
         self.mutex.unlock(self.h.io);
         self.h.approval = approveErased;
         self.h.approval_context = self;
+        self.h.setPlanApprovalCallback(self, planApprovalErased);
         if (self.h.canEscalateUnsandboxedBash()) {
             self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
         }
         defer {
             self.h.approval = null;
             self.h.approval_context = null;
+            self.h.setPlanApprovalCallback(null, null);
             self.h.setUnsandboxedBashCallback(null, null);
         }
         // Secure mode: attach client mcpServers once approval is active. For
@@ -1169,7 +1182,25 @@ const Server = struct {
             self.mutex.unlock(self.h.io);
         }
 
-        const write_res = if (tool_call.raw_input_command) |cmd_preview|
+        const write_res = if (tool_call.plan_text) |plan_text|
+            self.writeLocked(.{
+                .jsonrpc = "2.0",
+                .id = request_id,
+                .method = "session/request_permission",
+                .params = .{
+                    .sessionId = self.session_id orelse "",
+                    .toolCall = .{
+                        .toolCallId = request_id,
+                        .title = tool_call.title,
+                        .kind = tool_call.kind,
+                        .status = tool_call.status,
+                        .content = &.{.{ .type = "content", .content = .{ .type = "text", .text = plan_text } }},
+                        .rawInput = .{ .plan = plan_text },
+                    },
+                    .options = options,
+                },
+            })
+        else if (tool_call.raw_input_command) |cmd_preview|
             self.writeLocked(.{
                 .jsonrpc = "2.0",
                 .id = request_id,
@@ -1244,6 +1275,40 @@ const Server = struct {
                 break :blk .approved;
             },
             else => .denied,
+        };
+    }
+
+    fn planApprovalErased(context: ?*anyopaque, plan: []const u8, a: std.mem.Allocator, cancel_token: ?zpi.model.Cancel) anyerror!harness.plan_tools.PlanApprovalOutcome {
+        _ = a;
+        const self: *Server = @ptrCast(@alignCast(context.?));
+        return self.requestPlanApproval(plan, cancel_token);
+    }
+
+    fn requestPlanApproval(self: *Server, plan: []const u8, cancel_token: ?zpi.model.Cancel) harness.plan_tools.PlanApprovalOutcome {
+        if (self.h.unattended) return .unavailable;
+        const outcome = self.waitPermission(
+            .{ .allow_once = false, .allow_always = false, .reject_once = false, .reject_always = false, .plan_approve = true, .plan_reject = true },
+            cancel_token,
+            .{ .title = "ExitPlanMode", .kind = "switch_mode", .status = "pending", .plan_text = plan },
+            .{
+                .{ .optionId = "plan_approve", .name = "Approve plan", .kind = "allow_once" },
+                .{ .optionId = "plan_reject", .name = "Reject plan", .kind = "reject_once" },
+            },
+        );
+        return switch (outcome) {
+            .plan_approve => blk: {
+                self.h.setPlanMode(false);
+                if (self.session_id) |sid| {
+                    self.update(sid, .{
+                        .sessionUpdate = "current_mode_update",
+                        .currentModeId = "default",
+                    }) catch {};
+                }
+                break :blk .approved;
+            },
+            .plan_reject => .rejected,
+            .cancelled => .cancelled,
+            else => .rejected,
         };
     }
 
@@ -1490,4 +1555,40 @@ test "ACP utf8Prefix never splits multibyte UTF-8 characters" {
     try std.testing.expectEqualStrings("a中文", utf8Prefix(s, 7));
     try std.testing.expectEqualStrings(s, utf8Prefix(s, 8));
     try std.testing.expect(std.unicode.utf8ValidateSlice(utf8Prefix(s, 5)));
+}
+
+test "ACP plan approval options parse and resolve through the permission registry" {
+    const a = std.testing.allocator;
+    const approve_doc = try std.json.parseFromSlice(std.json.Value, a, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"plan_approve\"}}", .{});
+    defer approve_doc.deinit();
+    try std.testing.expectEqual(PermissionOption.plan_approve, Server.parsePermissionOption(approve_doc.value.object));
+    const reject_doc = try std.json.parseFromSlice(std.json.Value, a, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"plan_reject\"}}", .{});
+    defer reject_doc.deinit();
+    try std.testing.expectEqual(PermissionOption.plan_reject, Server.parsePermissionOption(reject_doc.value.object));
+    const cancelled_doc = try std.json.parseFromSlice(std.json.Value, a, "{\"outcome\":{\"outcome\":\"cancelled\"}}", .{});
+    defer cancelled_doc.deinit();
+    try std.testing.expectEqual(PermissionOption.cancelled, Server.parsePermissionOption(cancelled_doc.value.object));
+    const unknown_doc = try std.json.parseFromSlice(std.json.Value, a, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"other\"}}", .{});
+    defer unknown_doc.deinit();
+    try std.testing.expectEqual(PermissionOption.reject_once, Server.parsePermissionOption(unknown_doc.value.object));
+
+    var reg: PermissionRegistry = .{};
+    var plan_entry: Permission = .{
+        .expected_id = "perm-plan",
+        .allowed = .{ .allow_once = false, .reject_once = false, .plan_approve = true, .plan_reject = true },
+    };
+    try reg.registerLocked(&plan_entry);
+    defer reg.unregisterLocked(&plan_entry);
+    // A capability option is not accepted for a plan approval and fails closed.
+    try std.testing.expect(reg.resolveLocked("perm-plan", .allow_once));
+    try std.testing.expectEqual(PermissionOption.reject_once, plan_entry.option);
+
+    var plan_entry2: Permission = .{
+        .expected_id = "perm-plan-2",
+        .allowed = .{ .allow_once = false, .reject_once = false, .plan_approve = true, .plan_reject = true },
+    };
+    try reg.registerLocked(&plan_entry2);
+    defer reg.unregisterLocked(&plan_entry2);
+    try std.testing.expect(reg.resolveLocked("perm-plan-2", .plan_approve));
+    try std.testing.expectEqual(PermissionOption.plan_approve, plan_entry2.option);
 }

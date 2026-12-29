@@ -219,8 +219,6 @@ pub const Agent = struct {
         defer self.running = false;
         try self.append(message);
         try self.notifyCommit(sink);
-        const definition_buffer = try self.allocator.alloc(model.ToolDefinition, self.tools.len);
-        defer self.allocator.free(definition_buffer);
         var overflow_recovered = false;
         var midstream_recovered = false;
         var length_recoveries: u8 = 0;
@@ -231,6 +229,10 @@ pub const Agent = struct {
         var turn: usize = 0;
         while (self.max_turns == null or turn < self.max_turns.?) : (turn += 1) {
             if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
+            // Tools can change mid-turn (for example leaving Plan Mode through
+            // exit_plan approval), so size the buffer from the current tool list.
+            const definition_buffer = try self.allocator.alloc(model.ToolDefinition, self.tools.len);
+            defer self.allocator.free(definition_buffer);
             if (pending_steering) |steering| {
                 defer {
                     self.allocator.free(steering);

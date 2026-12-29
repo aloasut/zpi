@@ -1006,3 +1006,53 @@ test "turn_error still fires after turn_started when reconcile fails with Sessio
     try std.testing.expectEqual(@as(usize, 1), rec.errors);
     try std.testing.expectEqual(@as(?anyerror, error.SessionCommitFailed), rec.last_err);
 }
+
+test "plan mode exposes exit_plan and keeps it out of the default tool set" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = ".",
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "test-key",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const has = struct {
+        fn tool(tools: []const agent.Tool, name: []const u8) bool {
+            for (tools) |t| if (std.mem.eql(u8, t.definition.name, name)) return true;
+            return false;
+        }
+    }.tool;
+
+    try std.testing.expect(has(h.runtime.tools, "write"));
+    try std.testing.expect(has(h.runtime.tools, "bash"));
+    try std.testing.expect(has(h.runtime.tools, "todo"));
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+
+    h.setPlanMode(true);
+    try std.testing.expect(h.isPlanMode());
+    try std.testing.expect(has(h.runtime.tools, "read"));
+    try std.testing.expect(has(h.runtime.tools, "grep"));
+    try std.testing.expect(has(h.runtime.tools, "web_fetch"));
+    try std.testing.expect(has(h.runtime.tools, "todo"));
+    try std.testing.expect(has(h.runtime.tools, "ask_user"));
+    try std.testing.expect(has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(!has(h.runtime.tools, "write"));
+    try std.testing.expect(!has(h.runtime.tools, "bash"));
+    try std.testing.expect(!has(h.runtime.tools, "subagent"));
+    try std.testing.expect(!has(h.runtime.tools, "code_exec"));
+
+    h.setPlanMode(false);
+    try std.testing.expect(!h.isPlanMode());
+    try std.testing.expect(has(h.runtime.tools, "write"));
+    try std.testing.expect(has(h.runtime.tools, "bash"));
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+}

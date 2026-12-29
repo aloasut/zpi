@@ -484,6 +484,7 @@ pub const Harness = struct {
     todo_store: plan_tools.TodoStore = .{},
     todo_ctx: plan_tools.TodoToolContext = undefined,
     ask_ctx: plan_tools.AskToolContext = .{},
+    exit_plan_ctx: plan_tools.ExitPlanContext = .{},
     context_store: zpi.context_store.ContextStore = undefined,
     code_bridge: zpi.code_mode.Bridge = undefined,
     /// Set when the subagent definition was registered; it can match `--tools`.
@@ -812,7 +813,7 @@ pub const Harness = struct {
             .call_tool = codeModeCallToolErased,
             .temp_dir = self.tool_set.temp_dir,
         };
-        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 6);
+        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 7);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
         builtins[self.tool_set.tools.len] = try plan_tools.makeTodoTool(a, &self.todo_ctx);
         builtins[self.tool_set.tools.len + 1] = try plan_tools.makeAskUserTool(a, &self.ask_ctx);
@@ -820,6 +821,7 @@ pub const Harness = struct {
         builtins[self.tool_set.tools.len + 3] = try zpi.context_store.makeSearchTool(a, &self.context_store);
         builtins[self.tool_set.tools.len + 4] = try zpi.context_store.makeReadTool(a, &self.context_store);
         builtins[self.tool_set.tools.len + 5] = try zpi.code_mode.makeCodeExecTool(a, &self.code_bridge);
+        builtins[self.tool_set.tools.len + 6] = try plan_tools.makeExitPlanTool(a, &self.exit_plan_ctx);
         self.subagent_tool = builtins[self.tool_set.tools.len + 2];
         var registered_tools: []const agent.Tool = builtins;
         self.native_modules = try a.alloc(zpi.native_runtime.Module, options.native_plugins.len);
@@ -897,14 +899,17 @@ pub const Harness = struct {
         };
         self.tool_selection = saved_selection;
         const selected = try tool_selection.select(a, candidates, saved_selection);
-        self.enabled_tools = try a.alloc(agent.Tool, selected.len);
-        for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
-        self.base_enabled_tools = self.enabled_tools;
-        self.all_enabled_tools = self.enabled_tools;
+        // exit_plan is only advertised in Plan Mode; keep it out of the default tool list.
+        var default_list: std.ArrayList(agent.Tool) = .empty;
         var plan_list: std.ArrayList(agent.Tool) = .empty;
-        for (self.enabled_tools) |t| {
+        for (selected) |index| {
+            const t = registered_tools[index];
+            if (!std.mem.eql(u8, t.definition.name, "exit_plan")) try default_list.append(a, t);
             if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
         }
+        self.enabled_tools = try default_list.toOwnedSlice(a);
+        self.base_enabled_tools = self.enabled_tools;
+        self.all_enabled_tools = self.enabled_tools;
         self.plan_tools_slice = try plan_list.toOwnedSlice(a);
         self.base_plan_tools_slice = self.plan_tools_slice;
 
@@ -3489,6 +3494,13 @@ pub const Harness = struct {
         self.ask_ctx.ask_fn = cb;
     }
 
+    /// Register the interactive approval callback for the Plan Mode `exit_plan` tool.
+    /// When the callback returns `.approved` it must switch the session out of Plan Mode.
+    pub fn setPlanApprovalCallback(self: *Harness, context: ?*anyopaque, cb: ?plan_tools.PlanApprovalFn) void {
+        self.exit_plan_ctx.approve_context = context;
+        self.exit_plan_ctx.approve_fn = cb;
+    }
+
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
         self.tool_set.setPathAccessCallback(ctx, cb);
     }
@@ -3736,10 +3748,14 @@ pub const Harness = struct {
         return out.toOwnedSlice(a);
     }
 
+    pub fn isPlanMode(self: *const Harness) bool {
+        return self.plan_mode;
+    }
+
     pub fn isPlanModeSafeTool(tool: agent.Tool) bool {
         if (tool.read_only_concurrent) return true;
         const name = tool.definition.name;
-        return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user");
+        return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user") or std.mem.eql(u8, name, "exit_plan");
     }
 
     pub fn setPlanMode(self: *Harness, enabled: bool) void {
@@ -3954,6 +3970,10 @@ pub const Harness = struct {
         var plan_list: std.ArrayList(agent.Tool) = .empty;
         for (all_tools_mut) |t| {
             if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+        }
+        // all_tools_mut starts from base_enabled_tools, which omits exit_plan.
+        for (self.base_plan_tools_slice) |t| {
+            if (std.mem.eql(u8, t.definition.name, "exit_plan")) try plan_list.append(a, t);
         }
         const plan_tools_mut = try plan_list.toOwnedSlice(a);
 
