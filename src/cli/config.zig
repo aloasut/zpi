@@ -483,18 +483,129 @@ fn cloneJsonValue(a: std.mem.Allocator, value: std.json.Value, depth: usize) !st
 }
 
 const ModelRoute = struct { provider: []const u8, model: []const u8 };
+const max_models_json_bytes: usize = 4 * 1024 * 1024;
 
 fn loadProvidersObject(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) !?std.json.Value {
-    const path = try modelsFilePath(allocator, env, models_file_override);
-    return if (path) |p| blk: {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(4 * 1024 * 1024)) catch |err| {
-            if (err == error.FileNotFound and models_file_override == null and env.get("ZPI_MODELS_FILE") == null) break :blk null;
-            return err;
-        };
-        const normalized = try models_json.normalize(allocator, text);
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false });
-        break :blk try objectField(parsed.value, "providers");
-    } else null;
+    const file_providers: ?std.json.Value = blk: {
+        const path = try modelsFilePath(allocator, env, models_file_override);
+        if (path) |p| {
+            const text = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(max_models_json_bytes)) catch |err| {
+                if (err == error.FileNotFound and models_file_override == null and env.get("ZPI_MODELS_FILE") == null) break :blk null;
+                return err;
+            };
+            const normalized = try models_json.normalize(allocator, text);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false });
+            break :blk try objectField(parsed.value, "providers");
+        }
+        break :blk null;
+    };
+    const raw = env.get("ZPI_MODELS_JSON") orelse return file_providers;
+    const env_providers = try parseModelsEnvProviders(allocator, raw);
+    return try mergeProviders(allocator, file_providers, env_providers);
+}
+
+/// Inline provider configuration from the environment, same schema as
+/// models.json. Errors never include the raw value or resolved credentials.
+fn parseModelsEnvProviders(allocator: std.mem.Allocator, raw: []const u8) !std.json.Value {
+    if (raw.len > max_models_json_bytes) return error.ModelsEnvJsonTooLarge;
+    if (raw.len == 0) return error.InvalidModelsEnvJson;
+    const normalized = models_json.normalize(allocator, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidModelsEnvJson,
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidModelsEnvJson,
+    };
+    if (parsed.value != .object) return error.InvalidModelsEnvJson;
+    const providers = parsed.value.object.get("providers") orelse return error.InvalidModelsEnvJson;
+    if (providers != .object) return error.InvalidModelsEnvJson;
+    var it = providers.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object) return error.InvalidModelsEnvJson;
+        const models = entry.value_ptr.object.get("models") orelse continue;
+        if (models != .array) return error.InvalidModelsEnvJson;
+        for (models.array.items) |model| {
+            if (model != .object) return error.InvalidModelsEnvJson;
+            const id = model.object.get("id") orelse return error.InvalidModelsEnvJson;
+            if (id != .string or id.string.len == 0) return error.InvalidModelsEnvJson;
+        }
+    }
+    return providers;
+}
+
+/// Merge env providers into file providers: different providers coexist,
+/// same-name provider fields override, and same-provider models merge by id
+/// (env replaces a model with the same id, otherwise appends).
+fn mergeProviders(allocator: std.mem.Allocator, file: ?std.json.Value, env_providers: std.json.Value) !std.json.Value {
+    var merged: std.json.ObjectMap = .empty;
+    if (file) |file_value| {
+        if (file_value != .object) return error.InvalidModelsConfig;
+        var it = file_value.object.iterator();
+        while (it.next()) |entry| {
+            try merged.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.*);
+        }
+    }
+    var it = env_providers.object.iterator();
+    while (it.next()) |entry| {
+        const key = try allocator.dupe(u8, entry.key_ptr.*);
+        if (merged.getPtr(key)) |existing| {
+            if (existing.* == .object and entry.value_ptr.* == .object) {
+                existing.* = .{ .object = try mergeProviderObject(allocator, existing.object, entry.value_ptr.object) };
+            } else {
+                existing.* = entry.value_ptr.*;
+            }
+        } else {
+            try merged.put(allocator, key, entry.value_ptr.*);
+        }
+    }
+    return .{ .object = merged };
+}
+
+fn mergeProviderObject(allocator: std.mem.Allocator, base: std.json.ObjectMap, override: std.json.ObjectMap) !std.json.ObjectMap {
+    var result: std.json.ObjectMap = .empty;
+    var it = base.iterator();
+    while (it.next()) |entry| {
+        try result.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.*);
+    }
+    var oit = override.iterator();
+    while (oit.next()) |entry| {
+        const key = try allocator.dupe(u8, entry.key_ptr.*);
+        if (std.mem.eql(u8, entry.key_ptr.*, "models")) {
+            if (result.getPtr(key)) |existing_models| {
+                if (existing_models.* == .array and entry.value_ptr.* == .array) {
+                    existing_models.* = .{ .array = try mergeModelsArray(allocator, existing_models.array, entry.value_ptr.array) };
+                } else {
+                    existing_models.* = entry.value_ptr.*;
+                }
+            } else {
+                try result.put(allocator, key, entry.value_ptr.*);
+            }
+        } else {
+            try result.put(allocator, key, entry.value_ptr.*);
+        }
+    }
+    return result;
+}
+
+fn mergeModelsArray(allocator: std.mem.Allocator, base: std.json.Array, override: std.json.Array) !std.json.Array {
+    var result: std.json.Array = .init(allocator);
+    for (base.items) |item| try result.append(item);
+    for (override.items) |incoming| {
+        const incoming_id = incoming.object.get("id").?.string;
+        var replaced = false;
+        for (result.items) |*existing| {
+            if (existing.* != .object) continue;
+            const existing_id = existing.object.get("id") orelse continue;
+            if (existing_id == .string and std.mem.eql(u8, existing_id.string, incoming_id)) {
+                existing.* = incoming;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) try result.append(incoming);
+    }
+    return result;
 }
 
 pub const ListModelsOptions = struct {
@@ -1765,4 +1876,144 @@ test "invalid sampling thinking and extra_body config values are rejected" {
     try deep.appendSlice(a, "}}}");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = deep.items });
     try std.testing.expectError(error.InvalidExtraBody, load(a, std.testing.io, &env, .{ .provider = "fixture", .models_file = path }));
+}
+
+test "ZPI_MODELS_JSON alone provides providers and interpolates credentials" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try env.put("FIXTURE_ENV_KEY", "inline-secret-value");
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"inline\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"apiKey\":\"${FIXTURE_ENV_KEY}\",\"headers\":{\"X-Token\":\"$FIXTURE_ENV_KEY\"},\"models\":[{\"id\":\"m1\"}]}}}");
+
+    const selected = try load(a, std.testing.io, &env, .{ .provider = "inline", .model = "m1" });
+    try std.testing.expectEqualStrings("inline", selected.provider);
+    try std.testing.expectEqualStrings("m1", selected.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:1/v1/chat/completions", selected.endpoint);
+    try std.testing.expectEqualStrings("inline-secret-value", selected.api_key);
+    try std.testing.expectEqualStrings("inline-secret-value", http_headers.get(selected.headers, "x-token").?);
+
+    const listed = try listModels(a, std.testing.io, &env, null);
+    var saw_inline = false;
+    for (listed) |choice| {
+        if (std.mem.eql(u8, choice.provider, "inline") and std.mem.eql(u8, choice.id, "m1")) saw_inline = true;
+    }
+    try std.testing.expect(saw_inline);
+}
+
+test "ZPI_MODELS_JSON merges with the models file by provider fields and model ids" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try env.put("FIXTURE_ENV_KEY", "merged-secret");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"shared":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-Old":"file","X-Keep":"file"},"models":[{"id":"m1","contextWindow":1000,"maxTokens":1000},{"id":"file-only"}]},"fileonly":{"api":"openai-completions","baseUrl":"http://127.0.0.1:8/v1","models":[{"id":"f"}]}}}
+    });
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"baseUrl\":\"http://127.0.0.1:7/v1\",\"apiKey\":\"${FIXTURE_ENV_KEY}\",\"headers\":{\"X-New\":\"env\"},\"models\":[{\"id\":\"m1\",\"contextWindow\":2000,\"maxTokens\":3000},{\"id\":\"env-only\"}]},\"envonly\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:6/v1\",\"models\":[{\"id\":\"e\"}]}}}");
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+
+    // Same-name provider: env fields override, headers replace, models merge by id.
+    const m1 = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", m1.endpoint);
+    try std.testing.expectEqualStrings("merged-secret", m1.api_key);
+    try std.testing.expectEqual(@as(u32, 2000), m1.context_window);
+    try std.testing.expectEqual(@as(u32, 3000), m1.max_tokens);
+    try std.testing.expectEqualStrings("env", http_headers.get(m1.headers, "x-new").?);
+    try std.testing.expect(http_headers.get(m1.headers, "x-old") == null);
+    try std.testing.expect(http_headers.get(m1.headers, "x-keep") == null);
+
+    const file_only = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "file-only", .models_file = path });
+    try std.testing.expectEqualStrings("file-only", file_only.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", file_only.endpoint);
+    const env_only = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "env-only", .models_file = path });
+    try std.testing.expectEqualStrings("env-only", env_only.model);
+    const kept = try load(a, std.testing.io, &env, .{ .provider = "fileonly", .model = "f", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:8/v1/chat/completions", kept.endpoint);
+    const added = try load(a, std.testing.io, &env, .{ .provider = "envonly", .model = "e", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:6/v1/chat/completions", added.endpoint);
+
+    const listed = try listModels(a, std.testing.io, &env, path);
+    var saw_file_only = false;
+    var saw_env_only = false;
+    var saw_envonly = false;
+    for (listed) |choice| {
+        if (std.mem.eql(u8, choice.provider, "shared") and std.mem.eql(u8, choice.id, "file-only")) saw_file_only = true;
+        if (std.mem.eql(u8, choice.provider, "shared") and std.mem.eql(u8, choice.id, "env-only")) saw_env_only = true;
+        if (std.mem.eql(u8, choice.provider, "envonly") and std.mem.eql(u8, choice.id, "e")) saw_envonly = true;
+    }
+    try std.testing.expect(saw_file_only and saw_env_only and saw_envonly);
+}
+
+test "ZPI_MODELS_JSON rejects malformed oversized and structurally invalid values" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+
+    for ([_][]const u8{
+        "",
+        "{",
+        "{\"providers\":{\"x\":{\"apiKey\":\"secret-marker\"",
+        "[]",
+        "{}",
+        "{\"providers\":[]}",
+        "{\"providers\":{\"x\":\"not-an-object\"}}",
+        "{\"providers\":{\"x\":{\"models\":\"not-an-array\"}}}",
+        "{\"providers\":{\"x\":{\"models\":[{\"id\":5}]}}}",
+        "{\"providers\":{\"x\":{\"models\":[{\"name\":\"missing-id\"}]}}}",
+    }) |raw| {
+        try env.put("ZPI_MODELS_JSON", raw);
+        try std.testing.expectError(error.InvalidModelsEnvJson, load(a, std.testing.io, &env, .{ .provider = "x" }));
+    }
+
+    const oversized = try a.alloc(u8, max_models_json_bytes + 1);
+    @memset(oversized, ' ');
+    try env.put("ZPI_MODELS_JSON", oversized);
+    try std.testing.expectError(error.ModelsEnvJsonTooLarge, load(a, std.testing.io, &env, .{ .provider = "x" }));
+}
+
+test "ZPI_MODELS_JSON merges into the file selected by precedence" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "env.json", .data =
+        \\{"providers":{"p":{"api":"openai-completions","baseUrl":"http://127.0.0.1:2/v1","apiKey":"env-file","models":[{"id":"m"}]}}}
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "flag.json", .data =
+        \\{"providers":{"p":{"api":"openai-completions","baseUrl":"http://127.0.0.1:3/v1","apiKey":"flag-file","models":[{"id":"m"}]}}}
+    });
+    const env_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/env.json", .{tmp.sub_path});
+    const flag_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/flag.json", .{tmp.sub_path});
+    try env.put("ZPI_MODELS_FILE", env_path);
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"extra\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:4/v1\",\"models\":[{\"id\":\"e\"}]}}}");
+
+    const flagged = try load(a, std.testing.io, &env, .{ .provider = "p", .model = "m", .models_file = flag_path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:3/v1/chat/completions", flagged.endpoint);
+    try std.testing.expectEqualStrings("flag-file", flagged.api_key);
+    const flag_extra = try load(a, std.testing.io, &env, .{ .provider = "extra", .model = "e", .models_file = flag_path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:4/v1/chat/completions", flag_extra.endpoint);
+
+    const from_env = try load(a, std.testing.io, &env, .{ .provider = "p", .model = "m" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:2/v1/chat/completions", from_env.endpoint);
+    try std.testing.expectEqualStrings("env-file", from_env.api_key);
+    const env_extra = try load(a, std.testing.io, &env, .{ .provider = "extra", .model = "e" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:4/v1/chat/completions", env_extra.endpoint);
 }

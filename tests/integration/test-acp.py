@@ -923,6 +923,46 @@ def main():
                 acp.process.stdin.close()
                 acp.process.wait(timeout=10)
                 assert acp.process.returncode == 0, acp.process.returncode
+
+            # ZPI_MODELS_JSON injects providers without a models file, with ${ENV} interpolation.
+            env_only = dict(env)
+            env_only["ZPI_MODELS_JSON"] = json.dumps({"providers": {"envacp": {
+                "api": "openai-completions",
+                "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                "apiKey": "${ZPI_TEST_INLINE_KEY}",
+                "models": [{"id": "env-model", "maxTokens": 512}],
+            }}})
+            env_only["ZPI_TEST_INLINE_KEY"] = "fixture-inline"
+            env_cmd = [str(binary), "--mode", "acp", "--no-proxy",
+                       "--provider", "envacp", "--model", "env-model", "--cwd", str(root)]
+            acp = Acp(env_cmd, env_only, root)
+            init = acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            assert init["result"]["protocolVersion"] == 1, init
+            env_new = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            assert "result" in env_new, env_new
+            env_sid = env_new["result"]["sessionId"]
+            env_options = {o["value"] for o in env_new["result"]["configOptions"][0]["options"]}
+            assert "envacp/env-model" in env_options, env_options
+            assert env_new["result"]["configOptions"][0]["currentValue"] == "envacp/env-model", env_new
+            env_turn = acp.call("session/prompt", {
+                "sessionId": env_sid,
+                "prompt": [{"type": "text", "text": "read note.txt and report it"}],
+            })
+            assert env_turn["result"]["stopReason"] == "end_turn", env_turn
+            assert server.requests[-1]["model"] == "env-model", server.requests[-1]
+            assert not (root / ".zpi" / "agent" / "models.json").exists(), "ZPI_MODELS_JSON must not write models.json"
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Invalid ZPI_MODELS_JSON fails startup naming the variable without echoing its value.
+            bad_env = dict(env)
+            bad_env["ZPI_MODELS_JSON"] = '{"providers":{"x":{"apiKey":"marker"'  # truncated invalid JSON
+            bad = subprocess.run([str(binary), "models", "list"], cwd=root, env=bad_env,
+                                 capture_output=True, text=True, timeout=20)
+            assert bad.returncode != 0, bad
+            assert "InvalidModelsEnvJson" in bad.stderr and "ZPI_MODELS_JSON" in bad.stderr, bad.stderr
+            assert "marker" not in bad.stderr, bad.stderr
         finally:
             if "acp" in locals() and acp.process.poll() is None:
                 acp.process.kill()

@@ -124,6 +124,8 @@ const rules = [_]Rule{
     .{ .name = "InvalidCredential", .text = "credentials must be one line of at most 16 KiB; supply them via environment, models.json, or `zpi auth set`", .exit_code = 1 },
     .{ .name = "CommandCredentialUnsupported", .text = "credential commands are not executed; use $ENV_NAME interpolation or a literal value", .exit_code = 2 },
     .{ .name = "InvalidModelsConfig", .text = "models.json uses an unsupported shape; run `zpi doctor` to see which file is in effect", .exit_code = 1 },
+    .{ .name = "InvalidModelsEnvJson", .text = "ZPI_MODELS_JSON must be a JSON object with a providers map using the models.json schema; the value is not printed", .exit_code = 1 },
+    .{ .name = "ModelsEnvJsonTooLarge", .text = "ZPI_MODELS_JSON must be at most 4 MiB", .exit_code = 1 },
     .{ .name = "InvalidTemperature", .text = "models.json `temperature` must be a finite number from 0 to 2", .exit_code = 1 },
     .{ .name = "InvalidTopP", .text = "models.json `topP` must be a finite number from 0 to 1", .exit_code = 1 },
     .{ .name = "InvalidThinkingLevel", .text = "thinking level must be one of off|minimal|low|medium|high|xhigh|max", .exit_code = 2 },
@@ -222,7 +224,7 @@ test "diagnostics keep the error-name line and add static detail only when verbo
         "AuditIdExhausted",                   "InvalidAuditTime",                  "SecureModeRequiresAuditLog", "RequestGrantRequiresAuditLog",
         "PersistentPolicyRequiresSecureMode", "InsecureSecurityPolicyPermissions", "SecurityPolicyTooLarge",     "SecurityPolicyChanged",
         "CapabilityDenied",                   "UnsupportedTargetScopedGrant",      "AuditLogBusy",               "InvalidAuditFile",
-        "IncompleteAuditLog",                 "AuditLogFailed",
+        "IncompleteAuditLog",                 "AuditLogFailed",                    "InvalidModelsEnvJson",       "ModelsEnvJsonTooLarge",
     }) |name| try std.testing.expect(hintFor(name) != null);
     try std.testing.expect(hintFor("SomeUnlistedError") == null);
     try std.testing.expect(std.mem.indexOf(u8, hintFor("HttpConnectionClosing").?.text, "before sending response headers") != null);

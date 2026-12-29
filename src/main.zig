@@ -122,6 +122,7 @@ const help =
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
     \\  --verbose                  Static build details and hints for every error (stderr)
+    \\  ZPI_MODELS_JSON=JSON       Inline providers JSON merged over the models file (max 4 MiB)
     \\  ZPI_TRACE_PROVIDER=1       Trace OpenAI Chat Completions stream failures to stderr
     \\  ZPI_TRACE_PERF=1           Trace resume, history render, and shutdown phase timings to stderr
     \\  -h, --help             Show help
@@ -132,7 +133,8 @@ const help =
     \\Initial prompt: stdin + text files + PROMPT, up to 4 MiB total.
     \\Piped stdin: UTF-8, up to 1 MiB; trimmed and prepended without a separator.
     \\Models: ~/.zpi/agent/models.json; PI_CODING_AGENT_DIR, ZPI_MODELS_FILE,
-    \\--models-file override in order. Sessions use ~/.zpi/agent/sessions/. Tools run with
+    \\--models-file override in order. ZPI_MODELS_JSON merges inline providers (same
+    \\schema; env provider fields override, models merge by id). Sessions use ~/.zpi/agent/sessions/. Tools run with
     \\your process permissions. Native plugins are experimental; pi parity remains incomplete.
     \\
 ;

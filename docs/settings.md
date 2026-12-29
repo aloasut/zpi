@@ -86,6 +86,8 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 
 Custom provider entries in `~/.zpi/agent/models.json` accept the following optional fields at provider, `models[]`, and `modelOverrides` level. Later layers override earlier ones (provider → model → override); object-valued `extra_body` (max nesting depth 32) and `reasoningEffortAliases` merge recursively, while arrays and scalars replace.
 
+**`ZPI_MODELS_JSON` (environment provider injection).** Set `ZPI_MODELS_JSON` to a JSON string with the same `{"providers": {...}}` schema as `models.json` (max **4 MiB**; `apiKey` and header values may use `$NAME` / `${NAME}` environment interpolation, so secrets need not be written to disk). When a models file is also present (`--models-file` > `ZPI_MODELS_FILE` > `PI_CODING_AGENT_DIR/models.json` > `~/.zpi/agent/models.json`), the env providers are **merged** into it rather than replacing it: providers only in either source coexist, a same-name provider's fields (`api`, `baseUrl`, `apiKey`, `headers`, etc.) are overridden by the env entry, and a same-name provider's `models` array merges by `id` (env replaces an existing id in place and appends new ids; file-only models remain). Zpi never writes `ZPI_MODELS_JSON` back to disk. Invalid JSON, a wrong top-level/provider/`models` shape, or a value over 4 MiB fails startup with `InvalidModelsEnvJson` or `ModelsEnvJsonTooLarge`; diagnostics name the variable and never print its value or resolved credentials. `zpi models list`, `zpi doctor`, and ACP `session/new` model choices all use the merged providers.
+
 | Key | Type | Description |
 | --- | --- | --- |
 | `temperature` | `number` | Sampling temperature from `0` to `2`. Sent for OpenAI Chat Completions providers. |
