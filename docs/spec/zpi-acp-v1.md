@@ -1,9 +1,9 @@
 # Zpi ACP v1 (`--mode acp`)
 
 Zpi's `--mode acp` speaks the Agent Client Protocol v1 over stdio NDJSON. This
-note covers the session modes and Plan Mode approval added on top of the
-baseline ACP surface (model selection, streaming updates, session load,
-permissions, and slash commands).
+note covers the session modes, Plan Mode approval, and the read-only mode added
+on top of the baseline ACP surface (model selection, streaming updates, session
+load, permissions, and slash commands).
 
 ## Session modes
 
@@ -15,14 +15,23 @@ permissions, and slash commands).
 | Mode id | Name | Tools | Notes |
 | --- | --- | --- | --- |
 | `default` | Default | All selected tools | Subject to `--security` and OS sandbox policy |
-| `plan` | Plan | `read`, `grep`, `find`, `ls`, `get_content`, `web_fetch`, `web_search`, `context_search`, `context_read`, `todo`, `ask_user`, `exit_plan` | Planning only; `exit_plan` presents the plan for approval |
+| `plan` | Plan | `read`, `grep`, `find`, `ls`, `get_content`, `web_fetch`, `todo`, `ask_user`, `exit_plan` (with plan approval) | Planning only; `exit_plan` presents the plan for approval |
+| `read-only` | Read-only | `read`, `grep`, `find`, `ls`, `web_fetch`, `web_search`, `get_content`, `context_search`, `context_read` (when enabled) | No writes, shell, `todo`, `ask_user`, `exit_plan`, subagents, code mode, MCP, or skill tools |
 
-Attempts to call a write or exec tool while in `plan` fail closed through the
-tool gate.
+Entering `read-only` also narrows the OS sandbox to `read-only` when a sandbox
+backend is available, restoring the previous sandbox mode (and full-access
+state) when leaving the mode. Attempts to call a write or exec tool while in
+`plan` or `read-only` fail closed through the tool gate. While `read-only` is
+active, `/plan` does not change modes; `/plan status` and other `/plan` forms
+report that the session must switch to `default` with `session/set_mode` before
+using Plan Mode.
 
 ## Plan Mode approval (`ExitPlanMode`)
 
-`exit_plan` is advertised only in `plan` mode. Its schema is:
+`exit_plan` is advertised only in `plan` mode, and only while a plan approval
+callback is registered. ACP prompts register one; interactive TUI, print, JSON,
+RPC, and `--unattended` sessions have no approval callback, so their plan mode
+omits `exit_plan`. Its schema is:
 
 ```json
 {"type":"object","properties":{"plan":{"type":"string","minLength":1,"maxLength":65536}},"required":["plan"],"additionalProperties":false}
@@ -68,8 +77,10 @@ The client replies with a standard JSON-RPC result:
   `session/request_permission` with capability titles (for example
   `filesystem_write`); clients distinguish plan approval by
   `toolCall.title == "ExitPlanMode"`.
-- Non-ACP sessions (no approval callback) and `--unattended` do not block: the
-  tool returns unavailable and the session stays in `plan`.
+- Non-ACP sessions without an approval callback (interactive TUI, print, JSON,
+  RPC) and `--unattended` do not advertise `exit_plan` in `plan` mode, so the
+  model cannot call it; the session never blocks or sends
+  `session/request_permission`.
 
 Clients that parse Plan Mode requests the Kimi/Antumi way can read the plan text
 from the first `content` text block (or `rawInput.plan`, which carries the same

@@ -413,6 +413,8 @@ pub const TreePage = harness_tree.TreePage;
 pub const TreeCommandResult = harness_tree.TreeCommandResult;
 const BranchSummaryCapture = harness_tree.BranchSummaryCapture;
 
+pub const SessionMode = enum { default, plan, read_only };
+
 pub const Harness = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -479,8 +481,14 @@ pub const Harness = struct {
     tool_selection: tool_selection.Selection = .{},
     all_enabled_tools: []agent.Tool = &.{},
     plan_tools_slice: []agent.Tool = &.{},
+    plan_tools_no_exit_slice: []agent.Tool = &.{},
     base_plan_tools_slice: []agent.Tool = &.{},
-    plan_mode: bool = false,
+    base_plan_tools_no_exit_slice: []agent.Tool = &.{},
+    read_only_tools_slice: []agent.Tool = &.{},
+    base_read_only_tools_slice: []agent.Tool = &.{},
+    session_mode: SessionMode = .default,
+    saved_sandbox_mode: ?zpi.sandbox.Mode = null,
+    saved_full_access: bool = false,
     todo_store: plan_tools.TodoStore = .{},
     todo_ctx: plan_tools.TodoToolContext = undefined,
     ask_ctx: plan_tools.AskToolContext = .{},
@@ -899,19 +907,31 @@ pub const Harness = struct {
         };
         self.tool_selection = saved_selection;
         const selected = try tool_selection.select(a, candidates, saved_selection);
-        // exit_plan is only advertised in Plan Mode; keep it out of the default tool list.
+        // exit_plan is only advertised in Plan Mode while a plan approval callback is
+        // registered; keep it out of the default tool list.
         var default_list: std.ArrayList(agent.Tool) = .empty;
         var plan_list: std.ArrayList(agent.Tool) = .empty;
+        var plan_no_exit_list: std.ArrayList(agent.Tool) = .empty;
+        var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (selected) |index| {
             const t = registered_tools[index];
-            if (!std.mem.eql(u8, t.definition.name, "exit_plan")) try default_list.append(a, t);
-            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+            const is_exit_plan = std.mem.eql(u8, t.definition.name, "exit_plan");
+            if (!is_exit_plan) try default_list.append(a, t);
+            if (isPlanModeSafeTool(t)) {
+                try plan_list.append(a, t);
+                if (!is_exit_plan) try plan_no_exit_list.append(a, t);
+            }
+            if (isReadOnlyModeSafeTool(t)) try read_only_list.append(a, t);
         }
         self.enabled_tools = try default_list.toOwnedSlice(a);
         self.base_enabled_tools = self.enabled_tools;
         self.all_enabled_tools = self.enabled_tools;
         self.plan_tools_slice = try plan_list.toOwnedSlice(a);
+        self.plan_tools_no_exit_slice = try plan_no_exit_list.toOwnedSlice(a);
         self.base_plan_tools_slice = self.plan_tools_slice;
+        self.base_plan_tools_no_exit_slice = self.plan_tools_no_exit_slice;
+        self.read_only_tools_slice = try read_only_list.toOwnedSlice(a);
+        self.base_read_only_tools_slice = self.read_only_tools_slice;
 
         self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
         self.configureSecurity(&self.runtime);
@@ -1806,6 +1826,7 @@ pub const Harness = struct {
         for (self.tool_set.tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         try candidates.append(allocator, .{ .name = "todo", .builtin = true });
         try candidates.append(allocator, .{ .name = "ask_user", .builtin = true });
+        try candidates.append(allocator, .{ .name = "exit_plan", .builtin = true });
         if (self.subagent_tool) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         for (self.plugin_tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = false });
         for (self.native_modules[0..self.native_loaded]) |*module| {
@@ -3061,11 +3082,16 @@ pub const Harness = struct {
 
     fn beforeToolGateErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!?agent.ToolResult {
         const self: *Harness = @ptrCast(@alignCast(context.?));
-        if (self.plan_mode and !isPlanModeSafeTool(tool)) {
-            return .{
+        switch (self.session_mode) {
+            .plan => if (!isPlanModeSafeTool(tool)) return .{
                 .text = "Blocked: Plan Mode is active (read-only). Present your plan and ask the user to disable Plan Mode (`/plan off`) before editing files or running shell commands.",
                 .is_error = true,
-            };
+            },
+            .read_only => if (!isReadOnlyModeSafeTool(tool)) return .{
+                .text = "Blocked: Read-only mode is active. Workspace inspection and web lookups are available, but file writes and shell commands are disabled. Answer with what you can read.",
+                .is_error = true,
+            },
+            .default => {},
         }
         const rules = self.settings.hooks.pre_tool_use;
         if (rules.len == 0) return null;
@@ -3495,10 +3521,12 @@ pub const Harness = struct {
     }
 
     /// Register the interactive approval callback for the Plan Mode `exit_plan` tool.
+    /// `exit_plan` is advertised in Plan Mode only while a callback is registered.
     /// When the callback returns `.approved` it must switch the session out of Plan Mode.
     pub fn setPlanApprovalCallback(self: *Harness, context: ?*anyopaque, cb: ?plan_tools.PlanApprovalFn) void {
         self.exit_plan_ctx.approve_context = context;
         self.exit_plan_ctx.approve_fn = cb;
+        self.activateToolsForMode();
     }
 
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
@@ -3748,20 +3776,63 @@ pub const Harness = struct {
         return out.toOwnedSlice(a);
     }
 
-    pub fn isPlanMode(self: *const Harness) bool {
-        return self.plan_mode;
-    }
-
     pub fn isPlanModeSafeTool(tool: agent.Tool) bool {
         if (tool.read_only_concurrent) return true;
         const name = tool.definition.name;
         return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user") or std.mem.eql(u8, name, "exit_plan");
     }
 
-    pub fn setPlanMode(self: *Harness, enabled: bool) void {
-        self.plan_mode = enabled;
-        self.enabled_tools = if (enabled) self.plan_tools_slice else self.all_enabled_tools;
+    /// Read-only session mode: inspection and web lookup tools only. todo,
+    /// ask_user, exit_plan, subagent, code_exec, MCP and skill tools are excluded.
+    pub fn isReadOnlyModeSafeTool(tool: agent.Tool) bool {
+        return tool.read_only_concurrent or std.mem.eql(u8, tool.definition.name, "web_fetch");
+    }
+
+    pub fn isPlanMode(self: *const Harness) bool {
+        return self.session_mode == .plan;
+    }
+
+    pub fn isReadOnlyMode(self: *const Harness) bool {
+        return self.session_mode == .read_only;
+    }
+
+    fn toolsForMode(self: *const Harness, mode: SessionMode) []agent.Tool {
+        return switch (mode) {
+            .default => self.all_enabled_tools,
+            .plan => if (self.exit_plan_ctx.approve_fn != null) self.plan_tools_slice else self.plan_tools_no_exit_slice,
+            .read_only => self.read_only_tools_slice,
+        };
+    }
+
+    fn activateToolsForMode(self: *Harness) void {
+        self.enabled_tools = self.toolsForMode(self.session_mode);
         self.runtime.tools = self.enabled_tools;
+    }
+
+    /// Switch the session mode (default, plan, read-only). Entering read-only
+    /// narrows the OS sandbox to read-only when a backend is available, and
+    /// leaving restores the previous sandbox mode.
+    pub fn setSessionMode(self: *Harness, mode: SessionMode) void {
+        if (mode == .read_only and self.session_mode != .read_only) {
+            const previous_mode = self.sandbox.mode;
+            const previous_full_access = self.full_access;
+            if (self.setSandboxMode(.read_only)) |_| {
+                self.saved_sandbox_mode = previous_mode;
+                self.saved_full_access = previous_full_access;
+            } else |_| {}
+        } else if (mode != .read_only and self.session_mode == .read_only) {
+            if (self.saved_sandbox_mode) |previous| {
+                self.setSandboxMode(previous) catch {};
+                self.full_access = self.saved_full_access;
+                self.saved_sandbox_mode = null;
+            }
+        }
+        self.session_mode = mode;
+        self.activateToolsForMode();
+    }
+
+    pub fn setPlanMode(self: *Harness, enabled: bool) void {
+        self.setSessionMode(if (enabled) .plan else .default);
     }
 
     pub const SessionMcpSpec = struct {
@@ -3796,9 +3867,10 @@ pub const Harness = struct {
         }
         self.all_enabled_tools = self.base_enabled_tools;
         self.plan_tools_slice = self.base_plan_tools_slice;
+        self.plan_tools_no_exit_slice = self.base_plan_tools_no_exit_slice;
+        self.read_only_tools_slice = self.base_read_only_tools_slice;
         self.discovered_mcp_prompts = self.base_discovered_mcp_prompts;
-        self.enabled_tools = if (self.plan_mode) self.plan_tools_slice else self.all_enabled_tools;
-        self.runtime.tools = self.enabled_tools;
+        self.activateToolsForMode();
     }
 
     /// Best-effort attach session-scoped MCP servers (e.g., from ACP `session/new`
@@ -3968,22 +4040,33 @@ pub const Harness = struct {
         for (selected_new, 0..) |idx, i| all_tools_mut[base_len + i] = new_mcp_tools[idx];
 
         var plan_list: std.ArrayList(agent.Tool) = .empty;
+        var plan_no_exit_list: std.ArrayList(agent.Tool) = .empty;
+        var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (all_tools_mut) |t| {
-            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+            const is_exit_plan = std.mem.eql(u8, t.definition.name, "exit_plan");
+            if (isPlanModeSafeTool(t)) {
+                try plan_list.append(a, t);
+                if (!is_exit_plan) try plan_no_exit_list.append(a, t);
+            }
+            if (isReadOnlyModeSafeTool(t)) try read_only_list.append(a, t);
         }
         // all_tools_mut starts from base_enabled_tools, which omits exit_plan.
         for (self.base_plan_tools_slice) |t| {
             if (std.mem.eql(u8, t.definition.name, "exit_plan")) try plan_list.append(a, t);
         }
         const plan_tools_mut = try plan_list.toOwnedSlice(a);
+        const plan_tools_no_exit_mut = try plan_no_exit_list.toOwnedSlice(a);
+        const read_only_tools_mut = try read_only_list.toOwnedSlice(a);
 
         self.session_mcp_arena = arena;
         self.session_mcp_clients = clients;
         self.session_mcp_started = started;
         self.all_enabled_tools = all_tools_mut;
         self.plan_tools_slice = plan_tools_mut;
+        self.plan_tools_no_exit_slice = plan_tools_no_exit_mut;
+        self.read_only_tools_slice = read_only_tools_mut;
         self.discovered_mcp_prompts = try prompts_list.toOwnedSlice(a);
-        self.setPlanMode(self.plan_mode);
+        self.activateToolsForMode();
     }
 
     pub fn formatTodoList(self: *Harness, allocator: std.mem.Allocator) ![]u8 {

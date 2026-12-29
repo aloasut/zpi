@@ -1007,7 +1007,7 @@ test "turn_error still fires after turn_started when reconcile fails with Sessio
     try std.testing.expectEqual(@as(?anyerror, error.SessionCommitFailed), rec.last_err);
 }
 
-test "plan mode exposes exit_plan and keeps it out of the default tool set" {
+test "session modes expose distinct tool sets and keep exit_plan in plan mode only" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var env = std.process.Environ.Map.init(a);
@@ -1032,26 +1032,62 @@ test "plan mode exposes exit_plan and keeps it out of the default tool set" {
         }
     }.tool;
 
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
     try std.testing.expect(has(h.runtime.tools, "write"));
+    try std.testing.expect(has(h.runtime.tools, "edit"));
     try std.testing.expect(has(h.runtime.tools, "bash"));
     try std.testing.expect(has(h.runtime.tools, "todo"));
     try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
 
-    h.setPlanMode(true);
+    h.setSessionMode(.plan);
     try std.testing.expect(h.isPlanMode());
     try std.testing.expect(has(h.runtime.tools, "read"));
     try std.testing.expect(has(h.runtime.tools, "grep"));
     try std.testing.expect(has(h.runtime.tools, "web_fetch"));
     try std.testing.expect(has(h.runtime.tools, "todo"));
     try std.testing.expect(has(h.runtime.tools, "ask_user"));
-    try std.testing.expect(has(h.runtime.tools, "exit_plan"));
+    // exit_plan needs an approval callback (ACP registers one per prompt).
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
     try std.testing.expect(!has(h.runtime.tools, "write"));
     try std.testing.expect(!has(h.runtime.tools, "bash"));
     try std.testing.expect(!has(h.runtime.tools, "subagent"));
     try std.testing.expect(!has(h.runtime.tools, "code_exec"));
 
+    const ApproveStub = struct {
+        fn approve(_: ?*anyopaque, _: []const u8, _: std.mem.Allocator, _: ?zpi.model.Cancel) anyerror!plan_tools.PlanApprovalOutcome {
+            return .rejected;
+        }
+    };
+    h.setPlanApprovalCallback(null, ApproveStub.approve);
+    try std.testing.expect(has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(!has(h.runtime.tools, "write"));
+    h.setPlanApprovalCallback(null, null);
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+
+    var unmatched_arena = std.heap.ArenaAllocator.init(a);
+    defer unmatched_arena.deinit();
+    const unmatched = try h.unmatchedToolPatterns(unmatched_arena.allocator(), "exit_plan");
+    try std.testing.expectEqual(@as(usize, 0), unmatched.len);
+
+    h.setSessionMode(.read_only);
+    try std.testing.expect(h.isReadOnlyMode());
+    try std.testing.expect(has(h.runtime.tools, "read"));
+    try std.testing.expect(has(h.runtime.tools, "grep"));
+    try std.testing.expect(has(h.runtime.tools, "find"));
+    try std.testing.expect(has(h.runtime.tools, "ls"));
+    try std.testing.expect(has(h.runtime.tools, "web_fetch"));
+    try std.testing.expect(has(h.runtime.tools, "web_search"));
+    try std.testing.expect(!has(h.runtime.tools, "todo"));
+    try std.testing.expect(!has(h.runtime.tools, "ask_user"));
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(!has(h.runtime.tools, "write"));
+    try std.testing.expect(!has(h.runtime.tools, "edit"));
+    try std.testing.expect(!has(h.runtime.tools, "bash"));
+    try std.testing.expect(!has(h.runtime.tools, "subagent"));
+    try std.testing.expect(!has(h.runtime.tools, "code_exec"));
+
     h.setPlanMode(false);
-    try std.testing.expect(!h.isPlanMode());
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
     try std.testing.expect(has(h.runtime.tools, "write"));
     try std.testing.expect(has(h.runtime.tools, "bash"));
     try std.testing.expect(!has(h.runtime.tools, "exit_plan"));

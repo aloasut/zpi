@@ -161,7 +161,7 @@ pub fn runJobsCommand(self: anytype, a: std.mem.Allocator, raw_arg: []const u8) 
     if (std.mem.startsWith(u8, arg, "run ")) {
         const cmd = std.mem.trim(u8, arg["run ".len..], " \t\r\n");
         if (cmd.len == 0) return a.dupe(u8, "Usage: /jobs run <command>");
-        if (self.plan_mode) return a.dupe(u8, "Cannot start background shell command while Plan Mode is active (run `/plan off` first).");
+        if (self.isPlanMode()) return a.dupe(u8, "Cannot start background shell command while Plan Mode is active (run `/plan off` first).");
         const mgr = self.tool_set.bg_manager orelse return a.dupe(u8, "Background tasks unavailable.");
         const first_nl = std.mem.indexOfScalar(u8, cmd, '\n') orelse cmd.len;
         const task_name = cmd[0..@min(first_nl, 64)];

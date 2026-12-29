@@ -656,7 +656,7 @@ fn run(init: std.process.Init) !void {
                 .goal_info = CliAdapter.goalInfoErased,
                 .rewind = CliAdapter.rewindErased,
                 .plan_cmd = CliAdapter.planErased,
-                .plan_mode_active = h.plan_mode,
+                .plan_mode_active = h.isPlanMode(),
                 .thinking_level = @tagName(h.thinking_level),
                 .context_mode = h.contextModeStats().mode.name(),
                 .sandbox_mode = h.sandbox.mode.name(),

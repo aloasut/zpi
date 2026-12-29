@@ -103,6 +103,39 @@ class Provider(BaseHTTPRequestHandler):
                     chunks = [
                         {"choices": [{"index": 0, "delta": {"content": "plan executed"}, "finish_reason": "stop"}], "usage": usage},
                     ]
+        elif isinstance(last_user, str) and "read-only check" in last_user:
+            last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
+            turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+            tool_names = [t["function"]["name"] for t in request.get("tools", [])]
+            assert "read" in tool_names and "grep" in tool_names and "web_fetch" in tool_names, tool_names
+            for absent in ("write", "edit", "bash", "todo", "ask_user", "exit_plan", "subagent", "code_exec"):
+                assert absent not in tool_names, (absent, tool_names)
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-ro-read-1", "type": "function",
+                        "function": {"name": "read", "arguments": json.dumps({"path": "note.txt"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            elif len(turn_results) == 1:
+                assert "hello acp" in turn_results[-1]["content"], turn_results
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-ro-write-1", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": "ro_out.txt", "content": "should not exist\n"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            elif len(turn_results) == 2:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-ro-bash-1", "type": "function",
+                        "function": {"name": "bash", "arguments": json.dumps({"command": "echo nope > ro_out.txt"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "read-only blocked: " + turn_results[-1]["content"]}, "finish_reason": "stop"}], "usage": usage},
+                ]
         elif not tool_results:
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": "Reading "}, "finish_reason": None}]},
@@ -219,7 +252,7 @@ def main():
             assert Path(session_id).is_absolute() and session_id.endswith(".jsonl"), new
             modes = new["result"]["modes"]
             assert modes["currentModeId"] == "default", modes
-            assert [m["id"] for m in modes["availableModes"]] == ["default", "plan"], modes
+            assert [m["id"] for m in modes["availableModes"]] == ["default", "plan", "read-only"], modes
             config = new["result"]["configOptions"]
             ids = [option["id"] for option in config]
             assert ids == ["model", "thought_level", "mode"], config
@@ -230,6 +263,7 @@ def main():
             assert config[1]["category"] == "thought_level" and config[1]["type"] == "select", config
             assert config[1]["currentValue"] == "off", config
             assert config[2]["category"] == "mode" and config[2]["currentValue"] == "default", config
+            assert [o["value"] for o in config[2]["options"]] == ["default", "plan", "read-only"], config
 
             # Test session/set_mode + current_mode_update notification
             set_plan = acp.call("session/set_mode", {"sessionId": session_id, "modeId": "plan"})
@@ -520,7 +554,47 @@ def main():
             assert reset_sess["result"]["modes"]["currentModeId"] == "default", reset_sess
             reset_config = {option["id"]: option for option in reset_sess["result"]["configOptions"]}
             assert reset_config["mode"]["currentValue"] == "default", reset_config
-            assert [o["value"] for o in reset_config["mode"]["options"]] == ["default", "plan"], reset_config
+            assert [o["value"] for o in reset_config["mode"]["options"]] == ["default", "plan", "read-only"], reset_config
+
+            # --- Native read-only session mode ---
+            switched_ro = acp.call("session/set_config_option", {
+                "sessionId": reset_sid, "configId": "mode", "value": "read-only",
+            })
+            assert "result" in switched_ro, switched_ro
+            ro_config = {option["id"]: option for option in switched_ro["result"]["configOptions"]}
+            assert ro_config["mode"]["currentValue"] == "read-only", ro_config
+            pid_ro = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_ro, "method": "session/prompt", "params": {
+                "sessionId": reset_sid,
+                "prompt": [{"type": "text", "text": "read-only check"}],
+            }})
+            ro_texts = []
+            ro_perm = None
+            ro_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_ro and "result" in msg:
+                    ro_final = msg["result"]
+                    break
+                if msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        ro_texts.append(upd["content"]["text"])
+                elif msg.get("method") == "session/request_permission":
+                    ro_perm = msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+                else:
+                    raise AssertionError(msg)
+            assert ro_perm is None, f"read-only mode must not ask for approval: {ro_perm}"
+            assert ro_final["stopReason"] == "end_turn", ro_final
+            assert "read-only blocked:" in "".join(ro_texts), ro_texts
+            assert not (root / "ro_out.txt").exists(), "read-only mode wrote a file"
+            # session/load also starts in default instead of keeping read-only.
+            load_ro = acp.call("session/load", {"sessionId": reset_sid, "cwd": str(root), "mcpServers": []})
+            assert "result" in load_ro, load_ro
+            assert load_ro["result"]["modes"]["currentModeId"] == "default", load_ro
+            assert load_ro["result"]["configOptions"][2]["currentValue"] == "default", load_ro
 
             acp.process.stdin.close()
             acp.process.wait(timeout=10)

@@ -274,12 +274,28 @@ const Server = struct {
 
     const available_modes = [_]SessionMode{
         .{ .id = "default", .name = "Default", .description = "Full workspace tool set (subject to active security policy)" },
-        .{ .id = "plan", .name = "Plan", .description = "Read-only planning mode (file inspection, search, todo, and questions only)" },
+        .{ .id = "plan", .name = "Plan", .description = "Read-only planning mode (file inspection, search, todo, questions, and exit_plan approval)" },
+        .{ .id = "read-only", .name = "Read-only", .description = "Read-only workspace mode for answering and inspection (no file writes, shell, todo, questions, or plan approval)" },
     };
+
+    fn modeId(self: *const Server) []const u8 {
+        return switch (self.h.session_mode) {
+            .default => "default",
+            .plan => "plan",
+            .read_only => "read-only",
+        };
+    }
+
+    fn modeFromId(raw: []const u8) ?harness.SessionMode {
+        if (std.mem.eql(u8, raw, "default")) return .default;
+        if (std.mem.eql(u8, raw, "plan")) return .plan;
+        if (std.mem.eql(u8, raw, "read-only")) return .read_only;
+        return null;
+    }
 
     fn modeState(self: *const Server) SessionModeState {
         return .{
-            .currentModeId = if (self.h.plan_mode) "plan" else "default",
+            .currentModeId = self.modeId(),
             .availableModes = &available_modes,
         };
     }
@@ -288,6 +304,7 @@ const Server = struct {
     const mode_options = [_]ConfigSelectOption{
         .{ .value = "default", .name = "Default" },
         .{ .value = "plan", .name = "Plan (read-only)" },
+        .{ .value = "read-only", .name = "Read-only" },
     };
 
     fn configOptions(self: *Server, allocator: std.mem.Allocator) ![]ConfigOption {
@@ -337,7 +354,7 @@ const Server = struct {
             .name = "Mode",
             .category = "mode",
             .type = "select",
-            .currentValue = if (self.h.plan_mode) "plan" else "default",
+            .currentValue = self.modeId(),
             .options = &mode_options,
         };
         return config_options;
@@ -374,10 +391,10 @@ const Server = struct {
         } else if (is_thought) {
             _ = self.h.setThinking(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
         } else {
-            self.h.setPlanMode(std.mem.eql(u8, value.string, "plan"));
+            self.h.setSessionMode(modeFromId(value.string).?);
             try self.update(self.session_id.?, .{
                 .sessionUpdate = "current_mode_update",
-                .currentModeId = if (self.h.plan_mode) "plan" else "default",
+                .currentModeId = self.modeId(),
             });
         }
         const options = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
@@ -391,14 +408,12 @@ const Server = struct {
         if (self.isBusy()) return self.rpcError(id, -32603, "Cannot change settings while a prompt is in progress");
         const mode_val = params.get("modeId") orelse return self.rpcError(id, -32602, "Missing modeId");
         if (mode_val != .string) return self.rpcError(id, -32602, "modeId must be a string");
-        const is_default = std.mem.eql(u8, mode_val.string, "default");
-        const is_plan = std.mem.eql(u8, mode_val.string, "plan");
-        if (!is_default and !is_plan) return self.rpcError(id, -32602, "Unknown modeId");
-        self.h.setPlanMode(is_plan);
+        const mode = modeFromId(mode_val.string) orelse return self.rpcError(id, -32602, "Unknown modeId");
+        self.h.setSessionMode(mode);
         try self.response(id, .{});
         try self.update(self.session_id.?, .{
             .sessionUpdate = "current_mode_update",
-            .currentModeId = mode_val.string,
+            .currentModeId = self.modeId(),
         });
     }
 
@@ -565,7 +580,7 @@ const Server = struct {
         const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
-        self.h.setPlanMode(false);
+        self.h.setSessionMode(.default);
         _ = self.h.newSession() catch |err| {
             if (staged_mcp) |s| self.h.gpa.free(s);
             staged_owned = false;
@@ -638,7 +653,7 @@ const Server = struct {
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
         const next_id = try self.h.gpa.dupe(u8, path);
-        self.h.setPlanMode(false);
+        self.h.setSessionMode(.default);
         _ = self.h.resumeSessionForWorkspace(path, requested_cwd) catch |err| {
             self.h.gpa.free(next_id);
             if (staged_mcp) |s| self.h.gpa.free(s);
@@ -813,11 +828,17 @@ const Server = struct {
             return null;
         }
         if (std.mem.eql(u8, token, "/plan")) {
+            if (self.h.isReadOnlyMode()) {
+                return try scratch.dupe(u8, if (std.mem.eql(u8, arg, "status"))
+                    "Read-only mode is active. Switch to the default mode with session/set_mode before using Plan Mode."
+                else
+                    "Read-only mode is active. Switch to the default mode with session/set_mode before changing Plan Mode.");
+            }
             if (std.mem.eql(u8, arg, "status")) {
-                return try scratch.dupe(u8, if (self.h.plan_mode) "Plan Mode is active (read-only)." else "Plan Mode is inactive.");
+                return try scratch.dupe(u8, if (self.h.isPlanMode()) "Plan Mode is active (read-only)." else "Plan Mode is inactive.");
             }
             const next_state = if (arg.len == 0 or std.mem.eql(u8, arg, "toggle"))
-                !self.h.plan_mode
+                !self.h.isPlanMode()
             else if (std.mem.eql(u8, arg, "on") or std.mem.eql(u8, arg, "enable"))
                 true
             else if (std.mem.eql(u8, arg, "off") or std.mem.eql(u8, arg, "disable"))
@@ -828,7 +849,7 @@ const Server = struct {
             if (self.session_id) |sid| {
                 self.update(sid, .{
                     .sessionUpdate = "current_mode_update",
-                    .currentModeId = if (next_state) "plan" else "default",
+                    .currentModeId = self.modeId(),
                 }) catch {};
             }
             return try scratch.dupe(u8, if (next_state) "Plan Mode enabled (read-only tools only)." else "Plan Mode disabled (full tool set restored).");
@@ -1297,11 +1318,11 @@ const Server = struct {
         );
         return switch (outcome) {
             .plan_approve => blk: {
-                self.h.setPlanMode(false);
+                self.h.setSessionMode(.default);
                 if (self.session_id) |sid| {
                     self.update(sid, .{
                         .sessionUpdate = "current_mode_update",
-                        .currentModeId = "default",
+                        .currentModeId = self.modeId(),
                     }) catch {};
                 }
                 break :blk .approved;

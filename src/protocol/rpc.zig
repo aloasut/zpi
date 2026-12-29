@@ -397,7 +397,7 @@ const Server = struct {
                 .cwd = self.status.cwd,
                 .pendingMessageCount = pending_steering,
                 .pendingApprovalCount = self.approvals.count(),
-                .planMode = self.h.plan_mode,
+                .planMode = self.h.isPlanMode(),
                 .todoCount = self.h.todoCount(),
                 .securityMode = @tagName(self.h.security_policy.mode),
                 .sandboxMode = @tagName(self.h.sandbox.mode),
@@ -1088,7 +1088,7 @@ const Server = struct {
         defer self.h.gpa.free(tool_names);
         for (self.h.enabled_tools, tool_names) |tool, *dst| dst.* = tool.definition.name;
         return self.response(req, .{
-            .planMode = self.h.plan_mode,
+            .planMode = self.h.isPlanMode(),
             .tools = tool_names,
         });
     }
