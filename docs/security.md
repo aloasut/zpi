@@ -29,15 +29,30 @@ Keep the audit directory private. In interactive TUI mode, `--security secure` o
 - **OS sandbox (`--sandbox off|read-only|workspace-write`, `--sandbox-network off|on`, `--sandbox-backend auto|seatbelt|landlock|bwrap`)**: applies a shared OS confinement boundary to `bash`, user shell, `bg_run`, `rg`/`fd`, MCP stdio servers, the TypeScript extension host, and subagent child processes, plus canonical-path symlink checks on built-in file tools (`read`, `write`, `edit`, `ls`, `find`, `grep`). Uses macOS Seatbelt, Linux Landlock + seccomp-bpf, or `bwrap` fallback on Linux; fails closed (`SandboxUnavailable`) when no backend is available.
 - **Credential & environment isolation (`--env-isolation strict|inherit`, `--env-allow NAME`)**: strict mode (default with `--security secure` or active `--sandbox`) forwards only a minimal non-credential allowlist (`PATH`, `LANG`, `TERM`, etc.), isolates `HOME` and `TMPDIR` to the workspace, strips ambient provider/cloud/SSH/GPG secrets, and denies reads to host credential directories (`~/.ssh`, `~/.aws`, `~/.zpi`, `~/.pi`, `~/.gnupg`, etc.).
 - **Worktree-isolated parallel subagents (`--subagent-isolation shared|worktree|auto`)**: runs concurrent subagents in detached git worktrees with read-only parent `.git` metadata so parallel edits never race on the parent working tree or tamper with repository hooks, returning bounded `changedFiles` and unified `diff` summaries before cleanup.
-- **Unattended fail-stop execution (`--unattended`)**: requires headless mode, `--security secure`, `--audit-log`, an explicit private `--security-policy`, an active OS sandbox, and strict environment isolation. Disables interactive prompts and halts immediately on the first policy denial or workspace boundary violation after syncing the audit record.
+- **Unattended fail-stop execution (`--unattended`)**: requires a headless mode (`-p`, `--mode json`, `--mode rpc`, `--mode acp`); the interactive TUI rejects it. It never waits for interactive input, ACP `session/request_permission`, or plan approval. The first unresolved approval/denial or workspace-boundary violation halts the turn immediately after syncing any audit record (`-p` exits non-zero; RPC/ACP fail the turn and stay ready for the next request: policy denials and auto-denied escalations report `CapabilityDenied`, while workspace/sandbox boundary violations report their original error name such as `PathOutsideWorkspace` or `SandboxWriteDenied`). Pick one explicit policy combination:
+  - `--unattended --security compatibility`: requires an active OS sandbox (`workspace-write` by default; fails closed with `SandboxUnavailable` if none is available) and keeps strict confinement, `--sandbox-network off`, and strict child env isolation. No policy file is required and `--audit-log` is optional (recommended). Sandboxed reads/writes run normally; sandbox-escape requests such as `bash` with `unsandboxed: true` and out-of-workspace file operations auto-deny and fail-stop. Audit records automatic decisions (`unattended-escalation-denied`; boundary failures record `operation` with `outcome: "denied"`).
+  - `--unattended --security secure`: keeps the strict policy contract — requires an explicit private `--security-policy PATH`, `--audit-log PATH`, an active OS sandbox, and strict child env isolation. Policy allows execute; missing or denied grants auto-deny and fail-stop with the audited `missing-grant` / `explicit-deny` reason.
+  - `--unattended --full-access`: both flags must be given explicitly; no policy file or sandbox is needed (compatibility security, sandbox off, inherited child env). Every tool runs without approval; `--audit-log` if given records the compatibility allows. Use only when the caller already trusts the workspace and credentials.
+  - Plan approval (`exit_plan`) never blocks under `--unattended`: after the tool's normal policy authorization it auto-approves, returns to `default` mode, and records `unattended-plan-approved` in the audit log when configured. A policy denial of `exit_plan` fails stop before approval.
+  - Windows x64 has no OS sandbox backend, so compatibility and secure unattended modes fail closed (`SandboxUnavailable`); only the explicit `--unattended --full-access` combination runs there.
 
 ```sh
+# Compatibility + OS sandbox (audit recommended)
+zpi --unattended --security compatibility \
+  --audit-log "$HOME/.zpi/audit/unattended.jsonl" \
+  -p "Run bounded workspace checks"
+
+# Secure + explicit policy
 zpi --unattended \
   --security secure \
   --security-policy "$HOME/.zpi/policy.json" \
   --audit-log "$HOME/.zpi/audit/unattended.jsonl" \
   --subagent-isolation worktree \
   -p "Run bounded workspace checks"
+
+# Explicit all-allow automation
+zpi --unattended --full-access --audit-log "$HOME/.zpi/audit/full.jsonl" \
+  -p "Run the migration"
 ```
 
 Grant lifetimes and persistent policy schemas are documented in [security-capabilities.md](spec/security-capabilities.md), and the threat model and confinement evidence are mapped in [security-boundaries.md](spec/security-boundaries.md).

@@ -29,8 +29,9 @@ using Plan Mode.
 ## Plan Mode approval (`ExitPlanMode`)
 
 `exit_plan` is advertised only in `plan` mode, and only while a plan approval
-callback is registered. ACP prompts register one; interactive TUI, print, JSON,
-RPC, and `--unattended` sessions have no approval callback, so their plan mode
+callback is registered. ACP prompts register one; `--unattended` installs an
+auto-approving callback at startup. Interactive TUI, print, JSON, and RPC
+sessions without `--unattended` have no approval callback, so their plan mode
 omits `exit_plan`. Its schema is:
 
 ```json
@@ -78,10 +79,37 @@ The client replies with a standard JSON-RPC result:
   `filesystem_write`); clients distinguish plan approval by
   `toolCall.title == "ExitPlanMode"`.
 - Non-ACP sessions without an approval callback (interactive TUI, print, JSON,
-  RPC) and `--unattended` do not advertise `exit_plan` in `plan` mode, so the
-  model cannot call it; the session never blocks or sends
-  `session/request_permission`.
+  RPC) do not advertise `exit_plan` in `plan` mode, so the model cannot call it.
+- Under `--unattended`, an auto-approving callback is installed at startup, so
+  `exit_plan` is advertised in `plan` mode and never blocks or sends
+  `session/request_permission`. After the tool's normal policy authorization it
+  auto-approves, switches to `default`, emits `current_mode_update` with
+  `currentModeId: "default"`, and (when `--audit-log` is configured) records an
+  authorization event with `reason: "unattended-plan-approved"`.
 
 Clients that parse Plan Mode requests the Kimi/Antumi way can read the plan text
 from the first `content` text block (or `rawInput.plan`, which carries the same
 text) and match options whose `optionId` starts with `plan_`.
+
+## Unattended permission policy
+
+`--unattended` requires a headless mode (including `--mode acp`) and disables
+all interactive waiting. The server never sends `session/request_permission`
+for capability grants, unsandboxed bash escalation, or plan approval.
+
+| Invocation | Behavior | Audit (`--audit-log`) |
+| --- | --- | --- |
+| `--unattended --security compatibility` | Requires an active OS sandbox (`workspace-write` default; fails closed without a backend) with strict confinement. Sandboxed tools run. A sandbox-escape request (`bash` with `unsandboxed: true`) or out-of-workspace file operation auto-denies and fail-stops. No policy file; audit optional. | Records compatibility allows (`compatibility-implicit-allow`), `unattended-escalation-denied` denials, and operation `denied`/`failed` outcomes. |
+| `--unattended --security secure --security-policy PATH --audit-log PATH` | Requires the explicit private policy, audit log, sandbox, and strict env. Policy allows run; missing/denied grants auto-deny and fail-stop with `missing-grant` / `explicit-deny`. | Full authorization/operation trail. |
+| `--unattended --full-access` | Both flags must be explicit. Compatibility security with sandbox off and inherited child env; tools run without approval. | Optional; records compatibility allows. |
+
+Fail-stop over ACP: the worker stops immediately after the denial (a denied
+tool is not executed and later tool calls in that turn do not run, including
+bridged `zpi.call(...)` tools inside `code_exec`). The client receives
+`session/update` `agent_message_chunk` text `Turn failed: <error>` followed by
+the `session/prompt` response with `stopReason: "refusal"`; `<error>` is
+`CapabilityDenied` for a policy denial or auto-denied escalation, and the
+original error name (`PathOutsideWorkspace`, `SandboxWriteDenied`) for a
+workspace or sandbox boundary violation. No permission request is pending and
+the process stays ready for subsequent requests. Interactive TUI sessions
+reject `--unattended`.

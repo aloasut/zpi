@@ -40,6 +40,18 @@ class Provider(BaseHTTPRequestHandler):
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"content": "result:" + tool_results[-1]["content"]}, "finish_reason": "stop"}], "usage": usage},
                 ]
+        elif isinstance(last_user, str) and "write outside" in last_user:
+            if not tool_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-write-outside-1", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": server.outside_file, "content": "outside-ok\n"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "wrote outside"}, "finish_reason": "stop"}], "usage": usage},
+                ]
         elif isinstance(last_user, str) and "write out.txt" in last_user:
             if not tool_results:
                 chunks = [
@@ -103,6 +115,26 @@ class Provider(BaseHTTPRequestHandler):
                     chunks = [
                         {"choices": [{"index": 0, "delta": {"content": "plan executed"}, "finish_reason": "stop"}], "usage": usage},
                     ]
+        elif isinstance(last_user, str) and "code exec outside read" in last_user:
+            if not tool_results:
+                py_code = (
+                    "import zpi\n"
+                    "try:\n"
+                    f"    print(zpi.call('read', path={server.code_outside!r}))\n"
+                    "except Exception as exc:\n"
+                    "    print('caught', exc)\n"
+                    "print(zpi.call('read', path='note.txt'))\n"
+                )
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-code-outside-1", "type": "function",
+                        "function": {"name": "code_exec", "arguments": json.dumps({"language": "python", "code": py_code})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "code exec unexpectedly continued"}, "finish_reason": "stop"}], "usage": usage},
+                ]
         elif isinstance(last_user, str) and "read-only check" in last_user:
             last_user_idx = max(i for i, m in enumerate(messages) if m["role"] == "user")
             turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
@@ -220,6 +252,8 @@ def main():
         server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         server.daemon_threads = True
         server.requests = []
+        server.outside_file = ""
+        server.code_outside = ""
         models = root / "models.json"
         models.write_text(json.dumps({"providers": {"acp": {
             "api": "openai-completions",
@@ -923,6 +957,251 @@ def main():
                 acp.process.stdin.close()
                 acp.process.wait(timeout=10)
                 assert acp.process.returncode == 0, acp.process.returncode
+
+            # --- Unattended automation policy ---
+            # 1) --unattended --security compatibility with OS sandbox + audit:
+            # sandboxed writes run, escalation auto-denies and fails the turn
+            # without waiting for a client permission, plan approval auto-approves.
+            compat_unattended_audit = root / "unattended-compat-audit.jsonl"
+            compat_unattended_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                                     "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                                     "--unattended", "--security", "compatibility",
+                                     "--audit-log", str(compat_unattended_audit)]
+            acp = Acp(compat_unattended_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            cu_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            cu_write = acp.call("session/prompt", {"sessionId": cu_sid, "prompt": [{"type": "text", "text": "write out.txt"}]})
+            assert cu_write["result"]["stopReason"] == "end_turn", cu_write
+            assert (root / "out.txt").read_text() == "written-via-acp\n"
+            cu_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            pid_cu = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_cu, "method": "session/prompt", "params": {
+                "sessionId": cu_sid,
+                "prompt": [{"type": "text", "text": "run unsandboxed bash"}],
+            }})
+            cu_texts = []
+            cu_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_cu and "result" in msg:
+                    cu_final = msg["result"]
+                    break
+                assert msg.get("method") == "session/update", msg
+                upd = msg["params"]["update"]
+                if upd.get("sessionUpdate") == "agent_message_chunk":
+                    cu_texts.append(upd["content"]["text"])
+            assert cu_final["stopReason"] == "refusal", cu_final
+            assert "CapabilityDenied" in "".join(cu_texts), cu_texts
+            assert "result" in acp.call("session/set_mode", {"sessionId": cu_sid, "modeId": "plan"})
+            pid_cp = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_cp, "method": "session/prompt", "params": {
+                "sessionId": cu_sid,
+                "prompt": [{"type": "text", "text": "plan approval approve"}],
+            }})
+            cp_modes = []
+            cp_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_cp and "result" in msg:
+                    cp_final = msg["result"]
+                    break
+                assert msg.get("method") == "session/update", msg
+                upd = msg["params"]["update"]
+                if upd.get("sessionUpdate") == "current_mode_update":
+                    cp_modes.append(upd["currentModeId"])
+            assert cp_final["stopReason"] == "end_turn", cp_final
+            assert cp_modes and cp_modes[-1] == "default", cp_modes
+            assert (root / "out.txt").read_text() == "approved-plan-write\n"
+            # code_exec bridged boundary violation fail-stops the turn and audits denied.
+            with tempfile.TemporaryDirectory(prefix="zpi-acp-code-outside-") as code_outside:
+                code_outside_file = Path(code_outside) / "secret.txt"
+                code_outside_file.write_text("outside-code-secret\n")
+                server.code_outside = str(code_outside_file)
+                cu_code_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+                req_before = len(server.requests)
+                pid_cc = acp.next_id
+                acp.next_id += 1
+                acp.send({"jsonrpc": "2.0", "id": pid_cc, "method": "session/prompt", "params": {
+                    "sessionId": cu_code_sid,
+                    "prompt": [{"type": "text", "text": "code exec outside read"}],
+                }})
+                cc_texts = []
+                cc_final = None
+                while True:
+                    msg = acp.read_message()
+                    if msg.get("id") == pid_cc and "result" in msg:
+                        cc_final = msg["result"]
+                        break
+                    assert msg.get("method") == "session/update", msg
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        cc_texts.append(upd["content"]["text"])
+                assert cc_final["stopReason"] == "refusal", cc_final
+                assert "Turn failed: PathOutsideWorkspace" in "".join(cc_texts), cc_texts
+                assert len(server.requests) - req_before == 1, len(server.requests) - req_before
+                # The process stays ready for subsequent requests after fail-stop.
+                after = acp.call("session/prompt", {
+                    "sessionId": cu_code_sid,
+                    "prompt": [{"type": "text", "text": "check tools"}],
+                })
+                assert after["result"]["stopReason"] == "end_turn", after
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+            compat_audit = compat_unattended_audit.read_text()
+            assert '"reason":"unattended-escalation-denied"' in compat_audit, compat_audit
+            assert '"reason":"unattended-plan-approved"' in compat_audit, compat_audit
+            assert '"outcome":"denied"' in compat_audit, compat_audit
+            compat_records = [json.loads(line) for line in compat_audit.splitlines() if line.strip()]
+            assert any(
+                r["event"] == "operation" and r["capability"] == "filesystem.read" and r["outcome"] == "denied"
+                for r in compat_records
+            ), compat_records
+            assert not any(r["outcome"] == "failed" for r in compat_records), compat_records
+
+            # 2) --unattended --full-access: explicit all-allow, no permissions,
+            # writes outside the workspace work, plan auto-approves, audit optional.
+            with tempfile.TemporaryDirectory(prefix="zpi-acp-outside-") as outside_dir:
+                server.outside_file = str(Path(outside_dir) / "outside.txt")
+                fa_audit = root / "unattended-full-access-audit.jsonl"
+                fa_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                          "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                          "--unattended", "--full-access", "--audit-log", str(fa_audit)]
+                acp = Acp(fa_cmd, env, root)
+                assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+                fa_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+                fa_write = acp.call("session/prompt", {"sessionId": fa_sid, "prompt": [{"type": "text", "text": "write outside"}]})
+                assert fa_write["result"]["stopReason"] == "end_turn", fa_write
+                assert (Path(outside_dir) / "outside.txt").read_text() == "outside-ok\n"
+                # Leaving read-only must restore the saved full-access sandbox state.
+                assert "result" in acp.call("session/set_mode", {"sessionId": fa_sid, "modeId": "read-only"})
+                assert "result" in acp.call("session/set_mode", {"sessionId": fa_sid, "modeId": "plan"})
+                pid_fp = acp.next_id
+                acp.next_id += 1
+                acp.send({"jsonrpc": "2.0", "id": pid_fp, "method": "session/prompt", "params": {
+                    "sessionId": fa_sid,
+                    "prompt": [{"type": "text", "text": "plan approval approve"}],
+                }})
+                fp_modes = []
+                fp_final = None
+                while True:
+                    msg = acp.read_message()
+                    if msg.get("id") == pid_fp and "result" in msg:
+                        fp_final = msg["result"]
+                        break
+                    assert msg.get("method") == "session/update", msg
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "current_mode_update":
+                        fp_modes.append(upd["currentModeId"])
+                assert fp_final["stopReason"] == "end_turn", fp_final
+                assert fp_modes and fp_modes[-1] == "default", fp_modes
+                assert (root / "out.txt").read_text() == "approved-plan-write\n"
+                # read-only -> default restores full access for writes outside the workspace.
+                assert "result" in acp.call("session/set_mode", {"sessionId": fa_sid, "modeId": "read-only"})
+                assert "result" in acp.call("session/set_mode", {"sessionId": fa_sid, "modeId": "default"})
+                with tempfile.TemporaryDirectory(prefix="zpi-acp-outside-restored-") as outside_dir2:
+                    server.outside_file = str(Path(outside_dir2) / "outside-restored.txt")
+                    fa_sid2 = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+                    fa_write2 = acp.call("session/prompt", {
+                        "sessionId": fa_sid2,
+                        "prompt": [{"type": "text", "text": "write outside"}],
+                    })
+                    assert fa_write2["result"]["stopReason"] == "end_turn", fa_write2
+                    assert (Path(outside_dir2) / "outside-restored.txt").read_text() == "outside-ok\n"
+                acp.process.stdin.close()
+                acp.process.wait(timeout=10)
+                assert acp.process.returncode == 0, acp.process.returncode
+                fa_audit_text = fa_audit.read_text()
+                assert '"reason":"unattended-plan-approved"' in fa_audit_text, fa_audit_text
+                assert "compatibility-implicit-allow" in fa_audit_text, fa_audit_text
+                assert "FULL ACCESS" in acp.process.stderr.read().decode("utf-8", "replace")
+
+            # 3) --unattended --security secure: explicit policy allows work and
+            # plan approval; missing grants auto-deny and fail the turn with audit.
+            secure_allow_policy = root / "unattended-secure-policy.json"
+            secure_allow_policy.write_text(json.dumps({"version": 1, "grants": [
+                {"capability": "filesystem.read", "effect": "allow"},
+                {"capability": "filesystem.write", "effect": "allow"},
+            ]}))
+            secure_allow_policy.chmod(0o600)
+            secure_audit = root / "unattended-secure-audit.jsonl"
+            secure_unattended_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                                     "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                                     "--unattended", "--security", "secure",
+                                     "--security-policy", str(secure_allow_policy), "--audit-log", str(secure_audit)]
+            acp = Acp(secure_unattended_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            su_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            su_write = acp.call("session/prompt", {"sessionId": su_sid, "prompt": [{"type": "text", "text": "write out.txt"}]})
+            assert su_write["result"]["stopReason"] == "end_turn", su_write
+            assert (root / "out.txt").read_text() == "written-via-acp\n"
+            assert "result" in acp.call("session/set_mode", {"sessionId": su_sid, "modeId": "plan"})
+            pid_sup = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_sup, "method": "session/prompt", "params": {
+                "sessionId": su_sid,
+                "prompt": [{"type": "text", "text": "plan approval approve"}],
+            }})
+            sup_modes = []
+            sup_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_sup and "result" in msg:
+                    sup_final = msg["result"]
+                    break
+                assert msg.get("method") == "session/update", msg
+                upd = msg["params"]["update"]
+                if upd.get("sessionUpdate") == "current_mode_update":
+                    sup_modes.append(upd["currentModeId"])
+            assert sup_final["stopReason"] == "end_turn", sup_final
+            assert sup_modes and sup_modes[-1] == "default", sup_modes
+            assert (root / "out.txt").read_text() == "approved-plan-write\n"
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            secure_read_policy = root / "unattended-secure-read-policy.json"
+            secure_read_policy.write_text(json.dumps({"version": 1, "grants": [
+                {"capability": "filesystem.read", "effect": "allow"},
+            ]}))
+            secure_read_policy.chmod(0o600)
+            secure_deny_audit = root / "unattended-secure-deny-audit.jsonl"
+            secure_deny_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                               "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                               "--unattended", "--security", "secure",
+                               "--security-policy", str(secure_read_policy), "--audit-log", str(secure_deny_audit)]
+            acp = Acp(secure_deny_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            sd_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            (root / "out.txt").unlink()
+            pid_sd = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_sd, "method": "session/prompt", "params": {
+                "sessionId": sd_sid,
+                "prompt": [{"type": "text", "text": "write out.txt"}],
+            }})
+            sd_texts = []
+            sd_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_sd and "result" in msg:
+                    sd_final = msg["result"]
+                    break
+                assert msg.get("method") == "session/update", msg
+                upd = msg["params"]["update"]
+                if upd.get("sessionUpdate") == "agent_message_chunk":
+                    sd_texts.append(upd["content"]["text"])
+            assert sd_final["stopReason"] == "refusal", sd_final
+            assert "CapabilityDenied" in "".join(sd_texts), sd_texts
+            assert not (root / "out.txt").exists()
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+            deny_audit_text = secure_deny_audit.read_text()
+            assert '"decision":"deny"' in deny_audit_text and '"reason":"missing-grant"' in deny_audit_text, deny_audit_text
+            assert '"capability":"filesystem.write"' in deny_audit_text, deny_audit_text
 
             # ZPI_MODELS_JSON injects providers without a models file, with ${ENV} interpolation.
             env_only = dict(env)

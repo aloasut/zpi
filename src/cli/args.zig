@@ -553,7 +553,6 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
     }
     if (result.print_help or result.print_version) return result;
     if (result.full_access) {
-        if (result.unattended) return error.UnattendedRequiresSecureMode;
         if (result.require_sandbox) return error.SandboxRequired;
         if ((result.security_mode orelse .compatibility) != .compatibility or
             (result.sandbox_mode orelse .off) != .off or
@@ -860,4 +859,33 @@ test "CLI parses --max-turns and rejects out-of-range or non-numeric values" {
     try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "10001", "hi" }, false, false));
     try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "abc", "hi" }, false, false));
     try std.testing.expectError(error.MissingValue, parse(std.testing.allocator, &.{"--max-turns"}, false, false));
+}
+
+test "CLI parses unattended compatibility and explicit full-access combinations" {
+    const a = std.testing.allocator;
+    var compat = try parse(a, &.{ "--unattended", "--security", "compatibility", "-p", "hi" }, false, false);
+    defer compat.prompt.deinit(a);
+    try std.testing.expect(compat.unattended and !compat.full_access);
+    try std.testing.expectEqual(@as(?zpi.security.Mode, .compatibility), compat.security_mode);
+    try std.testing.expectEqual(@as(?[]const u8, null), compat.security_policy_file);
+    try std.testing.expectEqual(@as(?[]const u8, null), compat.audit_log);
+
+    var default_unattended = try parse(a, &.{ "--unattended", "-p", "hi" }, false, false);
+    defer default_unattended.prompt.deinit(a);
+    try std.testing.expect(default_unattended.unattended);
+    try std.testing.expectEqual(@as(?zpi.security.Mode, null), default_unattended.security_mode);
+
+    var full = try parse(a, &.{ "--unattended", "--full-access", "--audit-log", "audit.jsonl", "-p", "hi" }, false, false);
+    defer full.prompt.deinit(a);
+    try std.testing.expect(full.unattended and full.full_access);
+    try std.testing.expectEqual(@as(?zpi.security.Mode, .compatibility), full.security_mode);
+    try std.testing.expectEqual(@as(?zpi.sandbox.Mode, .off), full.sandbox_mode);
+    try std.testing.expectEqual(@as(?zpi.sandbox.EnvIsolation, .inherit), full.env_isolation);
+    try std.testing.expectEqualStrings("audit.jsonl", full.audit_log.?);
+
+    // Both flags are explicit; full access still rejects conflicting strict options.
+    try std.testing.expectError(error.ConflictingFullAccessOptions, parse(a, &.{ "--unattended", "--full-access", "--security", "secure", "-p", "hi" }, false, false));
+    try std.testing.expectError(error.SandboxRequired, parse(a, &.{ "--unattended", "--full-access", "--require-sandbox", "-p", "hi" }, false, false));
+    try std.testing.expectError(error.ConflictingFullAccessOptions, parse(a, &.{ "--unattended", "--full-access", "--sandbox", "workspace-write", "-p", "hi" }, false, false));
+    try std.testing.expectError(error.ConflictingFullAccessOptions, parse(a, &.{ "--unattended", "--full-access", "--env-isolation", "strict", "-p", "hi" }, false, false));
 }

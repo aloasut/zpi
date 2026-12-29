@@ -108,7 +108,10 @@ Authorization state is never inherited as a hidden ambient grant by a newly star
 
 - **Interactive TUI (`--security secure`)**: missing grants display a one-time `Allow once? [y/N]` prompt with the full capability and target label (wrapping long labels and requiring full visibility before `y` is accepted; `n`/Enter/cancel denies). Approvals never persist across calls. Both approvals (`policySource: "approval"`, `reason: "interactive-approval"`) and denials (`policySource: "approval"`, `reason: "interactive-denial"`) are written and synced to the audit log.
 - **Headless (`-p`, `--mode json`, `--mode rpc`, `-Dtui=none`)**: never waits for interactive input. Missing grants fail closed immediately. Tool denials return a structured redacted `details` object (`{ "type": "authorization_denied", "code": "CapabilityDenied", "capability", "targetKind", "policySource", "reason" }`). RPC `prompt` denials preserve the exact `{"type":"response","id":...,"command":"prompt","success":false,"error":"CapabilityDenied"}` frame.
-- **Unattended (`--unattended`)**: requires headless mode, `--security secure`, `--audit-log`, `--security-policy`, active OS sandbox (`workspace-write` or `read-only`), and strict environment isolation. Interactive approvals are disabled. The first policy denial or workspace boundary violation writes and syncs the audit record and immediately halts execution (fail-stop) with a non-zero exit code, canceling any active subagent batch or background task.
+- **Unattended (`--unattended`)**: requires headless mode (print, JSON, RPC, or ACP; the interactive TUI rejects it). Interactive approvals and client permission requests are disabled; plan approval (`exit_plan`) auto-approves after its normal authorization and records `unattended-plan-approved`. The first policy denial, auto-denied escalation (`unattended-escalation-denied`), or workspace boundary violation writes and syncs the audit record and immediately halts the turn (fail-stop): `-p` exits non-zero while RPC/ACP fail the turn with `CapabilityDenied` for policy denials and auto-denied escalations, or with the original error name (`PathOutsideWorkspace`, `SandboxWriteDenied`) for workspace/sandbox boundary violations, and stay ready for the next request. Accepted combinations:
+  - `--unattended --security compatibility`: active OS sandbox (`workspace-write` or explicit read-only) and strict env isolation; no policy file required, audit optional.
+  - `--unattended --security secure`: explicit `--security-policy`, `--audit-log`, active OS sandbox, and strict env isolation.
+  - `--unattended --full-access`: both flags explicit; compatibility security with sandbox off, inherited env, no policy required, audit optional.
 
 ## Audit event schema
 
@@ -143,7 +146,7 @@ The default audit sink is disabled unless configured by the caller, preserving e
 - Tool selection remains a declaration/dispatch filter, not a capability grant.
 - Explicitly loading a plugin, extension, or MCP server remains a trust decision; secure mode adds a pre-start grant check but cannot undo code that has already started.
 - Session files do not contain persistent grants, secrets, or audit records unless a future version explicitly defines a protected policy/session format.
-- New capability IDs and reason codes require a contract update and tests. Renaming an existing ID is a compatibility change.
+- New capability IDs and reason codes require a contract update and tests. Renaming an existing ID is a compatibility change. Unattended auto-decisions use the reason codes `unattended-escalation-denied` (authorization denial for unsandboxed bash escalation) and `unattended-plan-approved` (automatic `exit_plan` approval, `policySource: "system"`).
 
 ## Verification requirements
 

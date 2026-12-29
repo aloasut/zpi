@@ -725,6 +725,9 @@ def check_phase4_unattended_fail_stop(binary, server, root, ws, env):
     allowed_dir.mkdir()
     forbidden_dir = unattended_ws / "forbidden"
     forbidden_dir.mkdir()
+    code_outside = root / "outside" / "unattended-code-outside.txt"
+    code_outside.write_text("code outside secret\n")
+    (allowed_dir / "compat-code-inner.txt").write_text("inner\n")
 
     policy = root / "p4-unattended-policy.json"
     write_private_policy(policy, [
@@ -740,10 +743,13 @@ def check_phase4_unattended_fail_stop(binary, server, root, ws, env):
 
     # 1. Fail-closed startup validation for missing unattended requirements.
     for extra, expected_err in [
-        (["--unattended", "ignored"], "UnattendedRequiresSecureMode"),
         (["--unattended", "--security=secure", "--audit-log", str(root / "u1.jsonl"), "ignored"], "UnattendedRequiresSecurityPolicy"),
         (["--unattended", "--security=secure", "--audit-log", str(root / "u2.jsonl"), "--security-policy", str(policy), "--sandbox=off", "ignored"], "UnattendedRequiresSandbox"),
         (["--unattended", "--security=secure", "--audit-log", str(root / "u3.jsonl"), "--security-policy", str(policy), "--env-isolation=inherit", "ignored"], "UnattendedRequiresEnvIsolation"),
+        (["--unattended", "--security=compatibility", "--sandbox=off", "ignored"], "UnattendedRequiresSandbox"),
+        (["--unattended", "--security=compatibility", "--env-isolation=inherit", "ignored"], "UnattendedRequiresEnvIsolation"),
+        (["--unattended", "--full-access", "--security=secure", "ignored"], "ConflictingFullAccessOptions"),
+        (["--unattended", "--full-access", "--require-sandbox", "ignored"], "SandboxRequired"),
     ]:
         r = run_zpi(binary, base + extra, unattended_ws, env)
         assert r.returncode != 0 and expected_err in r.stderr, (extra, r.returncode, r.stderr)
@@ -803,6 +809,146 @@ def check_phase4_unattended_fail_stop(binary, server, root, ws, env):
     assert (allowed_dir / "ok.txt").read_text() == "clean"
     ok_records = [json.loads(line) for line in ok_audit.read_text().splitlines() if line.strip()]
     assert len(ok_records) == 2 and ok_records[1]["outcome"] == "allowed", ok_records
+
+    # 4. Unattended compatibility + OS sandbox: sandboxed writes run; a workspace
+    # boundary violation auto-denies and fail-stops, recorded in the audit log.
+    compat_audit = root / "p4-unattended-compat-audit.jsonl"
+    server.plans["unattended-compat-fail-stop"] = [
+        ("write", {"path": "allowed/compat-step1.txt", "content": "one"}),
+        ("write", {"path": str(root / "outside" / "compat-step2.txt"), "content": "two"}),
+        ("write", {"path": "allowed/compat-step3.txt", "content": "three"}),
+    ]
+    req_before = len(server.requests)
+    r_compat = run_zpi(binary, base + [
+        "--unattended", "--security=compatibility", "--audit-log", str(compat_audit),
+        "--tools", "write", "unattended-compat-fail-stop",
+    ], unattended_ws, env)
+    assert r_compat.returncode != 0, (r_compat.stdout, r_compat.stderr)
+    assert "PathOutsideWorkspace" in r_compat.stderr, r_compat.stderr
+    assert (allowed_dir / "compat-step1.txt").read_text() == "one"
+    assert not (root / "outside" / "compat-step2.txt").exists()
+    assert not (allowed_dir / "compat-step3.txt").exists()
+    assert len(server.requests) - req_before == 2, len(server.requests) - req_before
+    compat_records = [json.loads(line) for line in compat_audit.read_text().splitlines() if line.strip()]
+    assert len(compat_records) == 4, compat_records
+    assert (compat_records[0]["event"], compat_records[0]["decision"], compat_records[0]["policySource"]) == ("authorization", "allow", "compatibility")
+    assert (compat_records[1]["event"], compat_records[1]["outcome"]) == ("operation", "allowed")
+    assert (compat_records[2]["event"], compat_records[2]["decision"]) == ("authorization", "allow")
+    assert (compat_records[3]["event"], compat_records[3]["outcome"], compat_records[3]["reason"]) == ("operation", "denied", "denied")
+
+    # Unattended compatibility code_exec: a bridged read outside the workspace
+    # fail-stops at the first denial, audits denied, and runs no later tool.
+    code_compat_audit = root / "p4-unattended-code-compat-audit.jsonl"
+    code_script = (
+        "import zpi\n"
+        "try:\n"
+        f"    zpi.call('read', path={str(code_outside)!r})\n"
+        "except Exception as exc:\n"
+        "    print('caught', exc)\n"
+        "print(zpi.call('read', path='allowed/compat-code-inner.txt'))\n"
+    )
+    server.plans["unattended-compat-code-fail-stop"] = [
+        ("code_exec", {"language": "python", "code": code_script}),
+        ("write", {"path": "allowed/compat-code-step2.txt", "content": "two"}),
+        ("write", {"path": "allowed/compat-code-step3.txt", "content": "three"}),
+    ]
+    req_before = len(server.requests)
+    r_code = run_zpi(binary, base + [
+        "--unattended", "--security=compatibility", "--audit-log", str(code_compat_audit),
+        "--tools", "code_exec,read,write", "unattended-compat-code-fail-stop",
+    ], unattended_ws, env)
+    assert r_code.returncode != 0, (r_code.stdout, r_code.stderr)
+    assert "PathOutsideWorkspace" in r_code.stderr, r_code.stderr
+    assert not (allowed_dir / "compat-code-step2.txt").exists()
+    assert not (allowed_dir / "compat-code-step3.txt").exists()
+    assert len(server.requests) - req_before == 1, len(server.requests) - req_before
+    code_compat_records = [json.loads(line) for line in code_compat_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["event"] == "operation" and r["capability"] == "filesystem.read" and r["outcome"] == "denied"
+        for r in code_compat_records
+    ), code_compat_records
+    assert not any(r["outcome"] == "failed" for r in code_compat_records), code_compat_records
+
+    # Unattended secure code_exec: a policy-denied bridged tool fails the turn
+    # with CapabilityDenied, audits the denial, and runs no later tool.
+    code_secure_policy = root / "p4-unattended-code-secure-policy.json"
+    write_private_policy(code_secure_policy, [
+        {"capability": "process.exec", "effect": "allow"},
+        {"capability": "filesystem.write", "effect": "allow", "target": {"kind": "path", "value": str(allowed_dir), "match": "subtree"}},
+    ])
+    code_secure_audit = root / "p4-unattended-code-secure-audit.jsonl"
+    secure_script = (
+        "import zpi\n"
+        "try:\n"
+        "    print(zpi.call('read', path='allowed/compat-code-inner.txt'))\n"
+        "except Exception as exc:\n"
+        "    print('caught', exc)\n"
+        f"print(zpi.call('read', path={str(code_outside)!r}))\n"
+    )
+    server.plans["unattended-secure-code-fail-stop"] = [
+        ("code_exec", {"language": "python", "code": secure_script}),
+        ("write", {"path": "allowed/secure-code-step2.txt", "content": "two"}),
+    ]
+    req_before = len(server.requests)
+    r_sec_code = run_zpi(binary, base + [
+        "--unattended", "--security=secure", "--security-policy", str(code_secure_policy),
+        "--audit-log", str(code_secure_audit),
+        "--tools", "code_exec,read,write", "unattended-secure-code-fail-stop",
+    ], unattended_ws, env)
+    assert r_sec_code.returncode != 0, (r_sec_code.stdout, r_sec_code.stderr)
+    assert "CapabilityDenied" in r_sec_code.stderr, r_sec_code.stderr
+    assert not (allowed_dir / "secure-code-step2.txt").exists()
+    assert len(server.requests) - req_before == 1, len(server.requests) - req_before
+    sec_code_records = [json.loads(line) for line in code_secure_audit.read_text().splitlines() if line.strip()]
+    assert any(
+        r["event"] == "authorization" and r["capability"] == "filesystem.read" and r["decision"] == "deny"
+        and r["outcome"] == "denied" and r["reason"] == "missing-grant"
+        for r in sec_code_records
+    ), sec_code_records
+    assert any(r["event"] == "operation" and r["outcome"] == "denied" for r in sec_code_records), sec_code_records
+    assert not any(r["outcome"] == "failed" for r in sec_code_records), sec_code_records
+
+    # Unattended compatibility auto-denies unsandboxed bash escalation and fail-stops.
+    esc_audit = root / "p4-unattended-escalation-audit.jsonl"
+    server.plans["unattended-compat-escalation"] = [
+        ("bash", {"command": "echo should-not-run", "unsandboxed": True}),
+    ]
+    r_esc = run_zpi(binary, base + [
+        "--unattended", "--security=compatibility", "--audit-log", str(esc_audit),
+        "--tools", "bash", "unattended-compat-escalation",
+    ], unattended_ws, env)
+    assert r_esc.returncode != 0, (r_esc.stdout, r_esc.stderr)
+    assert "CapabilityDenied" in r_esc.stderr, r_esc.stderr
+    esc_records = [json.loads(line) for line in esc_audit.read_text().splitlines() if line.strip()]
+    assert any(r["decision"] == "deny" and r["reason"] == "unattended-escalation-denied" and r["capability"] == "process.exec" for r in esc_records), esc_records
+
+    # 5. Unattended full access (both flags explicit): no policy/sandbox needed,
+    # works outside the workspace, and optional audit records compatibility allows.
+    fa_audit = root / "p4-unattended-full-access-audit.jsonl"
+    fa_file = root / "outside" / "full-access.txt"
+    server.plans["unattended-full-access"] = [
+        ("write", {"path": str(fa_file), "content": "full"}),
+    ]
+    r_fa = run_zpi(binary, base + [
+        "--unattended", "--full-access", "--audit-log", str(fa_audit),
+        "--tools", "write", "unattended-full-access",
+    ], unattended_ws, env)
+    assert r_fa.returncode == 0, (r_fa.stdout, r_fa.stderr)
+    assert fa_file.read_text() == "full"
+    assert "FULL ACCESS" in r_fa.stderr, r_fa.stderr
+    fa_records = [json.loads(line) for line in fa_audit.read_text().splitlines() if line.strip()]
+    assert len(fa_records) == 2 and fa_records[1]["outcome"] == "allowed", fa_records
+    assert fa_records[0]["policySource"] == "compatibility", fa_records
+
+    fa_no_audit_file = root / "outside" / "full-access-no-audit.txt"
+    server.plans["unattended-full-access-no-audit"] = [
+        ("write", {"path": str(fa_no_audit_file), "content": "no-audit"}),
+    ]
+    r_fa2 = run_zpi(binary, base + [
+        "--unattended", "--full-access", "--tools", "write", "unattended-full-access-no-audit",
+    ], unattended_ws, env)
+    assert r_fa2.returncode == 0, (r_fa2.stdout, r_fa2.stderr)
+    assert fa_no_audit_file.read_text() == "no-audit"
     print("  [ok] Phase 4: explicit-policy unattended execution with audit and fail-stop")
 
 

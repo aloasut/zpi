@@ -1030,14 +1030,15 @@ const Server = struct {
         self.h.approval = approveErased;
         self.h.approval_context = self;
         self.h.setPlanApprovalCallback(self, planApprovalErased);
-        if (self.h.canEscalateUnsandboxedBash()) {
+        const install_escalation_callback = self.h.canEscalateUnsandboxedBash();
+        if (install_escalation_callback) {
             self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
         }
         defer {
             self.h.approval = null;
             self.h.approval_context = null;
             self.h.setPlanApprovalCallback(null, null);
-            self.h.setUnsandboxedBashCallback(null, null);
+            if (install_escalation_callback) self.h.setUnsandboxedBashCallback(null, null);
         }
         // Secure mode: attach client mcpServers once approval is active. For
         // `/mcp:` prompts attach BEFORE preparePrompt() so first-turn MCP
@@ -1305,8 +1306,20 @@ const Server = struct {
         return self.requestPlanApproval(plan, cancel_token);
     }
 
-    fn requestPlanApproval(self: *Server, plan: []const u8, cancel_token: ?zpi.model.Cancel) harness.plan_tools.PlanApprovalOutcome {
-        if (self.h.unattended) return .unavailable;
+    fn requestPlanApproval(self: *Server, plan: []const u8, cancel_token: ?zpi.model.Cancel) !harness.plan_tools.PlanApprovalOutcome {
+        if (self.h.unattended) {
+            if (cancel_token) |cancel_tok| if (cancel_tok.isCanceled()) return .cancelled;
+            const outcome = try self.h.unattendedPlanApproval();
+            if (outcome == .approved) {
+                if (self.session_id) |sid| {
+                    self.update(sid, .{
+                        .sessionUpdate = "current_mode_update",
+                        .currentModeId = self.modeId(),
+                    }) catch {};
+                }
+            }
+            return outcome;
+        }
         const outcome = self.waitPermission(
             .{ .allow_once = false, .allow_always = false, .reject_once = false, .reject_always = false, .plan_approve = true, .plan_reject = true },
             cancel_token,

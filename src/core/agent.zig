@@ -814,6 +814,8 @@ pub const Agent = struct {
                     .unknown
                 else if (err == error.Canceled)
                     if (context.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown
+                else if (err == error.CapabilityDenied or (self.fail_stop_on_denial and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)))
+                    .denied
                 else
                     .failed;
                 if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, outcome);

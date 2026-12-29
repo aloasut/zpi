@@ -47,7 +47,14 @@ pub const Bridge = struct {
     list_tools: *const fn (*anyopaque, std.mem.Allocator) anyerror![]ToolSummary,
     call_tool: *const fn (*anyopaque, agent.ToolContext, []const u8, std.json.Value) anyerror!BridgeCallResult,
     temp_dir: []const u8 = "",
+    /// When set, denial/boundary errors abort code_exec instead of being
+    /// returned to the script as catchable bridge failures.
+    fail_stop: bool = false,
 };
+
+fn isFatalBridgeError(err: anyerror) bool {
+    return err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied;
+}
 
 pub fn isBridgeAllowedTool(tool: agent.Tool) bool {
     const name = tool.definition.name;
@@ -402,7 +409,8 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
     var line_acc: std.ArrayList(u8) = .empty;
     defer line_acc.deinit(a);
     var read_chunk: [4096]u8 = undefined;
-    while (true) {
+    var fatal_error: ?anyerror = null;
+    while (fatal_error == null) {
         const n = child_stdout.readStreaming(io, &.{&read_chunk}) catch break;
         if (n == 0) break;
         var pos: usize = 0;
@@ -410,22 +418,44 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
             if (std.mem.indexOfScalarPos(u8, read_chunk[0..n], pos, '\n')) |nl| {
                 const seg = read_chunk[pos..nl];
                 if (line_acc.items.len + seg.len <= max_rpc_line_bytes) {
-                    try line_acc.appendSlice(a, seg);
+                    line_acc.appendSlice(a, seg) catch |err| {
+                        fatal_error = err;
+                        break;
+                    };
                 }
-                try handleStdoutLine(a, io, bridge, ctx, child_stdin, sentinel, line_acc.items, &stdout_buf, &stdout_truncated, &bridge_calls, true);
+                if (fatal_error != null) break;
+                handleStdoutLine(a, io, bridge, ctx, child_stdin, sentinel, line_acc.items, &stdout_buf, &stdout_truncated, &bridge_calls, true) catch |err| {
+                    fatal_error = err;
+                    break;
+                };
                 line_acc.clearRetainingCapacity();
                 pos = nl + 1;
             } else {
                 const rem = read_chunk[pos..n];
                 if (line_acc.items.len + rem.len <= max_rpc_line_bytes) {
-                    try line_acc.appendSlice(a, rem);
+                    line_acc.appendSlice(a, rem) catch |err| {
+                        fatal_error = err;
+                        break;
+                    };
                 }
                 break;
             }
         }
     }
-    if (line_acc.items.len > 0) {
-        try handleStdoutLine(a, io, bridge, ctx, child_stdin, sentinel, line_acc.items, &stdout_buf, &stdout_truncated, &bridge_calls, false);
+    if (fatal_error == null and line_acc.items.len > 0) {
+        handleStdoutLine(a, io, bridge, ctx, child_stdin, sentinel, line_acc.items, &stdout_buf, &stdout_truncated, &bridge_calls, false) catch |err| {
+            fatal_error = err;
+        };
+    }
+    if (fatal_error) |err| {
+        // Kill the script before joining stderr so a child blocked on the
+        // bridge pipe cannot keep the drainer open.
+        child_process.stopGroup(pid, .kill);
+        stderr_thread.join();
+        stderr_joined = true;
+        child.kill(io);
+        completed = true;
+        return err;
     }
 
     stderr_thread.join();
@@ -565,6 +595,7 @@ fn dispatchBridgeRpc(
         var sub_ctx = ctx;
         sub_ctx.allocator = scratch;
         const call_res = bridge.call_tool(bridge.context, sub_ctx, tool_v.string, args_v) catch |err| {
+            if (bridge.fail_stop and isFatalBridgeError(err)) return err;
             return std.fmt.allocPrint(a, "{{\"ok\":false,\"error\":{f}}}\n", .{std.json.fmt(@errorName(err), .{})});
         };
         if (!call_res.ok) {

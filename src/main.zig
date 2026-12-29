@@ -110,13 +110,14 @@ const help =
     \\                             (default: workspace-write + /tmp when supported; fails closed in secure)
     \\  --require-sandbox          Fail closed if no OS sandbox backend is available (even in compatibility mode)
     \\  --full-access              Use compatibility security, sandbox off, and inherited child environment
+    \\                             (with --unattended: explicit all-allow headless mode)
     \\  --sandbox-network MODE     Child network under sandbox: on (default in compatibility) or off (default in secure/explicit --sandbox)
     \\  --sandbox-backend NAME     Backend: auto (default), seatbelt, landlock, or bwrap
     \\  --shell NAME               Agent shell on Windows: auto (default), pwsh, or git-bash
     \\  --env-isolation MODE       Child env: inherit (default in compatibility) or strict (default in secure/explicit --sandbox)
     \\  --env-allow NAME           Forward an env var under strict isolation (repeatable)
     \\  --subagent-isolation MODE  Subagent workspace: auto (default), shared, or worktree
-    \\  --unattended               Headless fail-stop mode requiring secure + policy + sandbox + audit
+    \\  --unattended               Headless fail-stop mode: compatibility+sandbox, secure+policy+audit, or --full-access
     \\  --max-turns N              Limit agent turns per prompt (1..10000; default unlimited)
     \\  --output-schema PATH       Require final JSON output matching a JSON Schema file
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
@@ -548,6 +549,7 @@ fn run(init: std.process.Init) !void {
             .auto => .auto,
         } else null,
         .unattended = options.unattended,
+        .full_access = options.full_access,
         .max_turns = options.max_turns,
         .cancel_token = cancel_token,
     }, if (options.mode == .rpc or options.mode == .acp) null else .{ .context = &adapter, .emit = CliAdapter.emit });
@@ -558,7 +560,6 @@ fn run(init: std.process.Init) !void {
             std.Io.File.stderr().writeStreamingAll(init.io, "zpi: native plugin retained with undrained work\n") catch {};
         }
     }
-    h.full_access = options.full_access;
     if (options.full_access and options.mode != .interactive) {
         try std.Io.File.stderr().writeStreamingAll(init.io, "zpi: FULL ACCESS (sandbox off, child environment inherited)\n");
     }

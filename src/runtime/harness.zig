@@ -128,6 +128,8 @@ pub const Options = struct {
     env_allow: []const []const u8 = &.{},
     subagent_isolation: ?SubagentIsolation = null,
     unattended: bool = false,
+    /// Explicit all-allow unattended preset (`--unattended --full-access`).
+    full_access: bool = false,
     /// Upper bound on agent turns per prompt; CLI overrides settings and agent defaults.
     max_turns: ?usize = null,
     /// Require local provider credentials before launching MCP, extensions, or plugins.
@@ -595,6 +597,7 @@ pub const Harness = struct {
             .sandbox = .{},
             .subagent_isolation = options.subagent_isolation orelse .auto,
             .unattended = options.unattended,
+            .full_access = options.full_access,
             .max_turns_override = options.max_turns,
             .approval = null,
             .approval_context = null,
@@ -611,14 +614,21 @@ pub const Harness = struct {
             if (m.kind == .worker) try worker_manifests.append(a, m);
         }
         const manifests = worker_manifests.items;
-        if (options.unattended and options.security_mode != .secure) return error.UnattendedRequiresSecureMode;
+        const unattended_full_access = options.unattended and options.full_access;
+        if (unattended_full_access) {
+            if (options.security_mode != .compatibility or options.require_sandbox or
+                (options.sandbox_mode != null and options.sandbox_mode.? != .off) or
+                (options.env_isolation != null and options.env_isolation.? != .inherit))
+                return error.ConflictingFullAccessOptions;
+        }
         if (options.security_mode == .secure and options.audit_log == null) return error.SecureModeRequiresAuditLog;
-        if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
+        if (options.unattended and !unattended_full_access and options.security_mode == .secure and options.security_policy_file == null)
+            return error.UnattendedRequiresSecurityPolicy;
         if (options.security_policy_file != null and options.security_mode != .secure) return error.PersistentPolicyRequiresSecureMode;
         if (options.request_capabilities.len > 0 and options.audit_log == null) return error.RequestGrantRequiresAuditLog;
         const strict_sandbox = options.sandbox_mode != null or options.security_mode == .secure or options.unattended;
         const must_confine = strict_sandbox or options.require_sandbox;
-        const requested_sandbox_mode: zpi.sandbox.Mode = options.sandbox_mode orelse .workspace_write;
+        const requested_sandbox_mode: zpi.sandbox.Mode = if (options.full_access) .off else (options.sandbox_mode orelse .workspace_write);
         var resolved_backend: ?zpi.sandbox.ResolvedBackend = null;
         var sandbox_degraded = false;
         const effective_sandbox_mode: zpi.sandbox.Mode = if (requested_sandbox_mode == .off) blk: {
@@ -634,10 +644,13 @@ pub const Harness = struct {
             sandbox_degraded = true;
             break :blk .off;
         };
-        if (options.unattended and effective_sandbox_mode == .off) return error.UnattendedRequiresSandbox;
+        if (options.unattended and !unattended_full_access and effective_sandbox_mode == .off) return error.UnattendedRequiresSandbox;
         const effective_sandbox_network: zpi.sandbox.Network = options.sandbox_network orelse if (strict_sandbox) .off else .on;
-        const effective_env_isolation: zpi.sandbox.EnvIsolation = options.env_isolation orelse if (strict_sandbox and effective_sandbox_mode != .off) .strict else .inherit;
-        if (options.unattended and effective_env_isolation != .strict) return error.UnattendedRequiresEnvIsolation;
+        const effective_env_isolation: zpi.sandbox.EnvIsolation = if (options.full_access)
+            .inherit
+        else
+            options.env_isolation orelse if (strict_sandbox and effective_sandbox_mode != .off) .strict else .inherit;
+        if (options.unattended and !unattended_full_access and effective_env_isolation != .strict) return error.UnattendedRequiresEnvIsolation;
         if (manifests.len > 0 and options.security_mode == .secure and
             (effective_sandbox_mode == .off or effective_env_isolation != .strict)) return error.PluginRequiresConfinement;
         self.audit_sink = try zpi.audit.Sink.init(gpa, io, options.audit_log);
@@ -793,7 +806,16 @@ pub const Harness = struct {
             .sandbox = self.sandbox,
         });
         errdefer self.tool_set.deinit();
-        self.tool_set.setUnsandboxedEscalationAllowed(self.canEscalateUnsandboxedBash());
+        if (self.unattended) {
+            // Escalation attempts are routed to the auto-deny policy so they
+            // audit and fail-stop instead of returning a retryable tool result.
+            self.tool_set.setUnsandboxedBashCallback(self, denyUnattendedEscalationErased);
+            self.tool_set.setUnsandboxedEscalationAllowed(true);
+            self.exit_plan_ctx.approve_fn = unattendedPlanApprovalErased;
+            self.exit_plan_ctx.approve_context = self;
+        } else {
+            self.tool_set.setUnsandboxedEscalationAllowed(self.canEscalateUnsandboxedBash());
+        }
         if (self.tool_set.bg_manager) |mgr| {
             mgr.setWakeHook(.{ .context = self, .trigger = bgWakeErased });
         }
@@ -820,6 +842,7 @@ pub const Harness = struct {
             .list_tools = codeModeListToolsErased,
             .call_tool = codeModeCallToolErased,
             .temp_dir = self.tool_set.temp_dir,
+            .fail_stop = self.unattended,
         };
         const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 7);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
@@ -2487,12 +2510,12 @@ pub const Harness = struct {
     }
 
     pub fn configureSecurity(self: *Harness, runtime: *agent.Agent) void {
+        runtime.fail_stop_on_denial = self.unattended;
         if (self.security_policy.mode == .compatibility and !self.audit_sink.enabled() and self.security_policy.grants.len == 0) return;
         runtime.security_context = self;
         runtime.authorize_tool = authorizeToolErased;
         runtime.authorize_url = authorizeUrlErased;
         runtime.audit_tool_outcome = auditToolOutcomeErased;
-        runtime.fail_stop_on_denial = self.unattended;
     }
 
     fn authorizeToolErased(context: ?*anyopaque, tool: agent.Tool, tool_context: agent.ToolContext, arguments: std.json.Value, authorization: *?zpi.security.Authorization) anyerror!void {
@@ -3230,6 +3253,10 @@ pub const Harness = struct {
         return list.toOwnedSlice(allocator);
     }
 
+    fn isFailStopError(err: anyerror) bool {
+        return err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied;
+    }
+
     fn codeModeCallToolErased(
         context: *anyopaque,
         tool_ctx: agent.ToolContext,
@@ -3257,17 +3284,28 @@ pub const Harness = struct {
             if (enforce_security and !tool.defer_authorization) {
                 authorizeToolErased(self, tool, tool_ctx, arguments, &authorization) catch |err| {
                     if (err == error.CapabilityDenied) {
+                        if (self.unattended) return error.CapabilityDenied;
                         return .{ .ok = false, .text = "Capability denied by security policy" };
                     }
                     return err;
                 };
             }
-            if (beforeToolGateErased(self, tool, tool_ctx, arguments) catch null) |blocked| {
+            const gate: ?agent.ToolResult = beforeToolGateErased(self, tool, tool_ctx, arguments) catch |err| blk: {
+                if (self.unattended and isFailStopError(err)) {
+                    if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .denied) catch {};
+                    return err;
+                }
+                break :blk null;
+            };
+            if (gate) |blocked| {
                 if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
                 return .{ .ok = false, .text = blocked.text };
             }
             const res = tool.execute(tool.context, tool_ctx, arguments) catch |err| {
-                if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
+                const denied = err == error.CapabilityDenied or
+                    (self.unattended and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied));
+                if (enforce_security) auditToolOutcomeErased(self, tool, authorization, if (denied) .denied else .failed) catch {};
+                if (self.unattended and isFailStopError(err)) return err;
                 return .{ .ok = false, .text = @errorName(err) };
             };
             if (enforce_security) {
@@ -3529,13 +3567,69 @@ pub const Harness = struct {
         self.activateToolsForMode();
     }
 
+    /// `--unattended` never waits for plan approval: policy authorization for
+    /// the exit_plan call already ran; record the automatic approval and leave
+    /// Plan Mode. Audit failures fail-stop through CapabilityDenied.
+    pub fn unattendedPlanApproval(self: *Harness) !plan_tools.PlanApprovalOutcome {
+        _ = self.audit_sink.append(.{
+            .event = .authorization,
+            .parent_id = null,
+            .source = .builtin_tool,
+            .capability = .filesystem_read,
+            .target_kind = .tool,
+            .mode = self.security_policy.mode,
+            .decision = .allow,
+            .outcome = .allowed,
+            .policy_source = .system,
+            .reason = "unattended-plan-approved",
+        }) catch return error.CapabilityDenied;
+        self.setSessionMode(.default);
+        return .approved;
+    }
+
+    fn unattendedPlanApprovalErased(context: ?*anyopaque, plan: []const u8, a: std.mem.Allocator, cancel_token: ?zpi.model.Cancel) anyerror!plan_tools.PlanApprovalOutcome {
+        _ = plan;
+        _ = a;
+        if (cancel_token) |cancel| if (cancel.isCanceled()) return .cancelled;
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        return self.unattendedPlanApproval();
+    }
+
+    /// Unattended policy for unsandboxed bash escalation: record the denial
+    /// (when auditing) and fail-stop the turn with CapabilityDenied.
+    pub fn denyUnattendedEscalation(self: *Harness) anyerror!bool {
+        _ = self.audit_sink.append(.{
+            .event = .authorization,
+            .parent_id = null,
+            .source = .builtin_tool,
+            .capability = .process_exec,
+            .target_kind = .command,
+            .mode = self.security_policy.mode,
+            .decision = .deny,
+            .outcome = .denied,
+            .policy_source = .validation,
+            .reason = "unattended-escalation-denied",
+        }) catch return error.CapabilityDenied;
+        return error.CapabilityDenied;
+    }
+
+    fn denyUnattendedEscalationErased(context: *anyopaque, a: std.mem.Allocator, io: std.Io, command: []const u8, cancel: ?zpi.model.Cancel) anyerror!bool {
+        _ = a;
+        _ = io;
+        _ = command;
+        _ = cancel;
+        const self: *Harness = @ptrCast(@alignCast(context));
+        return self.denyUnattendedEscalation();
+    }
+
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
         self.tool_set.setPathAccessCallback(ctx, cb);
     }
 
     /// Returns true if the session security policy permits interactive one-shot
     /// unsandboxed bash confirmation (strictly forbidden in secure mode,
-    /// `--require-sandbox`, or unattended sessions).
+    /// `--require-sandbox`, or unattended sessions; unattended routes escalation
+    /// attempts to an auto-deny callback that audits and fail-stops).
     pub fn canEscalateUnsandboxedBash(self: *const Harness) bool {
         if (self.security_policy.mode == .secure) return false;
         if (self.require_sandbox or self.unattended) return false;
@@ -3822,9 +3916,23 @@ pub const Harness = struct {
             } else |_| {}
         } else if (mode != .read_only and self.session_mode == .read_only) {
             if (self.saved_sandbox_mode) |previous| {
-                self.setSandboxMode(previous) catch {};
-                self.full_access = self.saved_full_access;
+                if (self.saved_full_access and previous == .off) {
+                    // Restore the pre-read-only full-access state directly: the
+                    // unattended/require-sandbox `.off` guard applies to disabling
+                    // confinement, not to returning to a saved full-access preset.
+                    self.sandbox_mutex.lockUncancelable(self.io);
+                    self.sandbox.mode = .off;
+                    self.sandbox_degraded = false;
+                    self.sandbox_summary = "off (full access)";
+                    self.tool_set.updateSandbox(self.sandbox);
+                    self.sandbox_mutex.unlock(self.io);
+                    self.full_access = true;
+                } else {
+                    self.setSandboxMode(previous) catch {};
+                    self.full_access = self.saved_full_access;
+                }
                 self.saved_sandbox_mode = null;
+                self.saved_full_access = false;
             }
         }
         self.session_mode = mode;

@@ -1092,3 +1092,217 @@ test "session modes expose distinct tool sets and keep exit_plan in plan mode on
     try std.testing.expect(has(h.runtime.tools, "bash"));
     try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
 }
+
+test "unattended startup validation allows explicit full access and rejects missing sandbox or secure policy" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    const base: harness_mod.Options = .{
+        .host_cwd = dir,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    };
+    var secure_no_policy = base;
+    secure_no_policy.unattended = true;
+    secure_no_policy.security_mode = .secure;
+    secure_no_policy.audit_log = "unused-audit.jsonl";
+    try std.testing.expectError(error.UnattendedRequiresSecurityPolicy, Harness.create(a, io, &env, secure_no_policy, null));
+
+    var compat_no_sandbox = base;
+    compat_no_sandbox.unattended = true;
+    compat_no_sandbox.sandbox_mode = .off;
+    try std.testing.expectError(error.UnattendedRequiresSandbox, Harness.create(a, io, &env, compat_no_sandbox, null));
+
+    var conflicting_full = base;
+    conflicting_full.unattended = true;
+    conflicting_full.full_access = true;
+    conflicting_full.security_mode = .secure;
+    conflicting_full.audit_log = "unused-audit.jsonl";
+    try std.testing.expectError(error.ConflictingFullAccessOptions, Harness.create(a, io, &env, conflicting_full, null));
+}
+
+test "unattended full access sets fail-stop, auto-approves plan exit, and audits auto decisions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    // Compatibility unattended without audit still arms fail-stop in the
+    // compatibility early-return path (no security callbacks configured).
+    const silent = try Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .unattended = true,
+        .full_access = true,
+        .sandbox_mode = .off,
+        .env_isolation = .inherit,
+    }, null);
+    defer silent.deinit();
+    try std.testing.expect(silent.unattended and silent.full_access);
+    try std.testing.expect(silent.runtime.fail_stop_on_denial);
+    try std.testing.expectEqual(zpi.sandbox.Mode.off, silent.sandbox.mode);
+    try std.testing.expect(silent.exit_plan_ctx.approve_fn != null);
+    try std.testing.expect(silent.tool_set.runtime_ctx.request_unsandboxed_bash != null);
+
+    const audit_path = try std.fs.path.join(a, &.{ dir, "unattended-audit.jsonl" });
+    defer a.free(audit_path);
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .unattended = true,
+        .full_access = true,
+        .sandbox_mode = .off,
+        .env_isolation = .inherit,
+        .audit_log = audit_path,
+    }, null);
+    defer h.deinit();
+    try std.testing.expect(h.runtime.fail_stop_on_denial);
+
+    // exit_plan in unattended mode auto-approves and leaves Plan Mode.
+    h.setSessionMode(.plan);
+    var exit_plan_tool: ?agent.Tool = null;
+    for (h.runtime.tools) |tool| {
+        if (std.mem.eql(u8, tool.definition.name, "exit_plan")) exit_plan_tool = tool;
+    }
+    const plan_tool = exit_plan_tool orelse return error.MissingExitPlanTool;
+    var args = try std.json.parseFromSlice(std.json.Value, a, "{\"plan\":\"ship it\"}", .{});
+    defer args.deinit();
+    const tool_ctx: agent.ToolContext = .{ .allocator = a, .io = io, .cwd = dir };
+    const plan_result = try plan_tool.execute(plan_tool.context, tool_ctx, args.value);
+    try std.testing.expect(!plan_result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, plan_result.text, "Plan approved") != null);
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
+
+    // Escalation attempts auto-deny and return CapabilityDenied for fail-stop.
+    try std.testing.expectError(error.CapabilityDenied, h.denyUnattendedEscalation());
+
+    const audit = try std.Io.Dir.cwd().readFileAlloc(io, audit_path, a, .limited(64 * 1024));
+    defer a.free(audit);
+    var lines = std.mem.splitScalar(u8, audit, '\n');
+    var plan_seen = false;
+    var escalation_seen = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const reason = obj.get("reason").?.string;
+        if (std.mem.eql(u8, reason, "unattended-plan-approved")) {
+            plan_seen = true;
+            try std.testing.expectEqualStrings("authorization", obj.get("event").?.string);
+            try std.testing.expectEqualStrings("allow", obj.get("decision").?.string);
+            try std.testing.expectEqualStrings("system", obj.get("policySource").?.string);
+            try std.testing.expectEqualStrings("filesystem.read", obj.get("capability").?.string);
+        } else if (std.mem.eql(u8, reason, "unattended-escalation-denied")) {
+            escalation_seen = true;
+            try std.testing.expectEqualStrings("authorization", obj.get("event").?.string);
+            try std.testing.expectEqualStrings("deny", obj.get("decision").?.string);
+            try std.testing.expectEqualStrings("denied", obj.get("outcome").?.string);
+            try std.testing.expectEqualStrings("process.exec", obj.get("capability").?.string);
+        }
+    }
+    try std.testing.expect(plan_seen);
+    try std.testing.expect(escalation_seen);
+}
+
+test "unattended full access restores sandbox after leaving read-only mode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    const outside_dir = try outside_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(outside_dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .unattended = true,
+        .full_access = true,
+        .sandbox_mode = .off,
+        .env_isolation = .inherit,
+    }, null);
+    defer h.deinit();
+
+    const backend_available = if (zpi.sandbox.detectBackend(io, .auto)) |_| true else |_| false;
+    h.setSessionMode(.read_only);
+    try std.testing.expect(h.isReadOnlyMode());
+    if (backend_available) {
+        try std.testing.expectEqual(zpi.sandbox.Mode.read_only, h.sandbox.mode);
+        try std.testing.expect(!h.full_access);
+    }
+    h.setSessionMode(.plan);
+    try std.testing.expect(h.isPlanMode());
+    try std.testing.expectEqual(zpi.sandbox.Mode.off, h.sandbox.mode);
+    try std.testing.expect(h.full_access);
+    h.setSessionMode(.default);
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
+    try std.testing.expectEqual(zpi.sandbox.Mode.off, h.sandbox.mode);
+    try std.testing.expect(h.full_access);
+
+    var write_tool: ?agent.Tool = null;
+    var saw_bash = false;
+    for (h.runtime.tools) |tool| {
+        if (std.mem.eql(u8, tool.definition.name, "write")) write_tool = tool;
+        if (std.mem.eql(u8, tool.definition.name, "bash")) saw_bash = true;
+    }
+    try std.testing.expect(saw_bash);
+    const tool = write_tool orelse return error.MissingWriteTool;
+    const outside_path = try std.fs.path.join(a, &.{ outside_dir, "restored.txt" });
+    defer a.free(outside_path);
+    var tool_arena = std.heap.ArenaAllocator.init(a);
+    defer tool_arena.deinit();
+    const ta = tool_arena.allocator();
+    const args_json = try std.fmt.allocPrint(ta, "{{\"path\":{f},\"content\":\"restored\"}}", .{std.json.fmt(outside_path, .{})});
+    var args = try std.json.parseFromSlice(std.json.Value, ta, args_json, .{});
+    defer args.deinit();
+    const res = try tool.execute(tool.context, .{ .allocator = ta, .io = io, .cwd = dir }, args.value);
+    try std.testing.expect(!res.is_error);
+    const written = try std.Io.Dir.cwd().readFileAlloc(io, outside_path, a, .limited(64));
+    defer a.free(written);
+    try std.testing.expectEqualStrings("restored", written);
+}
